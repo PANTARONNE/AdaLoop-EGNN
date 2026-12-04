@@ -47,3 +47,25 @@ def load_checkpoint(path):
     if result.get("format_version") != 1:
         raise ValueError("Unsupported checkpoint format")
     return result
+
+
+def evaluation_execution(checkpoint):
+    execution = checkpoint["config"]["model"]["execution"]
+    calibration = checkpoint.get("calibration")
+    if calibration is None:
+        return execution
+    return {**execution, "threshold": calibration["threshold"]}
+
+
+def require_current_controller(config):
+    execution = config["model"]["execution"]
+    if execution.get("inference_rule") == "cdf":
+        raise ValueError(
+            "Legacy CDF controller is incompatible with signed-delta stopping. "
+            "Start halting training with init_from pointing to a predictor checkpoint."
+        )
+    if (
+        config["task"].get("phase") == "halting"
+        and execution.get("inference_rule") != "stop_probability"
+    ):
+        raise ValueError("Halting training requires stop_probability and the path_nll loss")

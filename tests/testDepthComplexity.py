@@ -44,7 +44,7 @@ def run_fixture(tmp_path, monkeypatch, samples, adaptive_config):
         "config": {
             "seed": 0,
             "model": {"weight_tying": True, "execution": {
-                "name": "adaptive", "depth": 3, "threshold": 0.5, "inference_rule": "cdf",
+                "name": "adaptive", "depth": 3,
             }},
             "task": {"supervision": "adaptive", "normalization": "mad"},
         },
@@ -71,10 +71,10 @@ def run_fixture(tmp_path, monkeypatch, samples, adaptive_config):
                     "property": "mu", "unit": "D", "supervision": "adaptive",
                     "train_depth": 3, "weight_tying": True, "seed": 0,
                     "execution_mode": "diagnostic",
-                    "inference_rule": "cdf", "threshold": 0.5,
+                    "inference_rule": "first_nonnegative", "threshold": 0.0,
                     "readout_depth": depth, "y_true": 0.0, "y_pred": error,
                     "halt_depth": 2 if i == 0 else 1, "executed_depth": 3, "valid_depth": True,
-                    "q": 0.5, "p": 1 / 3, "survival": (4 - depth) / 3, "expected_depth": 2.0,
+                    "stop_score": None if depth == 3 else (depth - 2 + i),
                 })
         target = run / "predictions" / f"{split}_best_diagnostic_by_depth.csv"
         write_csv(target, rows, DIAGNOSTIC_FIELDS)
@@ -136,7 +136,8 @@ def test_cli_rejects_removed_cost_option(run_fixture, capsys):
 
 @pytest.mark.parametrize("corruption", [
     "checkpoint", "split", "duplicate", "missing_depth", "missing_sample",
-    "nan", "halt", "label", "hard", "invalid_depth", "complexity_missing",
+    "nan", "halt", "label", "hard", "invalid_depth", "score_sign", "forced_score",
+    "complexity_missing",
     "complexity_duplicate", "complexity_split", "complexity_nan", "merged", "summary",
 ])
 def test_invalid_caches_fail_without_silent_overwrite(run_fixture, corruption):
@@ -158,11 +159,14 @@ def test_invalid_caches_fail_without_silent_overwrite(run_fixture, corruption):
             rows.append(rows[0].copy())
         elif corruption in ("missing_depth", "complexity_missing"):
             rows.pop()
+        elif corruption == "forced_score":
+            rows[2]["stop_score"] = 0
         elif corruption == "missing_sample":
             rows = [row for row in rows if row["sample_id"] != "fixture:1"]
         else:
             key, value = {
                 "checkpoint": ("checkpoint_id", "stale"),
+                "score_sign": ("stop_score", "0"),
                 "split": ("split", "test"), "nan": ("y_pred", "nan"),
                 "halt": ("halt_depth", "1"), "label": ("y_true", "1"),
                 "hard": ("execution_mode", "hard"), "invalid_depth": ("readout_depth", "4"),

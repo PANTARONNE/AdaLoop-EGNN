@@ -15,7 +15,6 @@
 
 默认 `task.target=mu`、`task.normalization=mad`，归一化仅用训练标签拟合。
 可通过 `task.normalization=standard` 或 `none` 切换；对照实验需统一该设置。
-默认 `model.execution.threshold=0.5`。
 改变深度仍使用 `model.execution.depth`；自适应模型中该值表示 Kmax。
 
 固定深度、Loop、M0 诊断和 AdaLoop 均直接使用 `dataset=qm9`、`dataset.root=data/qm9`。
@@ -25,173 +24,36 @@
 PyG 标签直接读取，不额外扣除原子参考值；zpve 为 eV，U0 是总能量目标。
 `qm9_egnn` 和 `qm9_loop_egnn` 仍默认 final 监督。
 
-**Halting Controller 设计**
+## 停止器与在线推理
 
-设分子图 $b$ 有 $N_b$ 个节点，最大展开深度为 $K=K_{\max}$，第 $k$ 步节点特征为
-$h_{b,i}^{(k)}\in\mathbb{R}^{d}$。$h^{(0)}$ 是 initializer 输出；每一步先执行共享的
-`EGNNStep`，再由共享 readout/head 得到该深度的归一化预测 $\hat y_{b,k}$，
-同时由 controller 判断是否停止。消息传播、readout/head 和 controller 的参数均跨深度共享，
-controller 不显式输入深度 $k$。
-
-Controller 在每个图内计算以下统计量：
+令 $h_v^{(0)}$ 为初始化器给原子 $v$ 的表示，第 $t$ 轮只向停止器传入
+$\Delta h_v^{(t)}=h_v^{(t)}-h_v^{(t-1)}$。图索引用于按分子聚合。对每个分子计算
 
 $$
-\mu_{b,k}=\frac{1}{N_b}\sum_i h_{b,i}^{(k)},\qquad
-\sigma_{b,k}=\sqrt{\frac{1}{N_b}\sum_i
-\left(h_{b,i}^{(k)}-\mu_{b,k}\right)^{\odot 2}+\epsilon},
+s_t=\rho\!\left(\sum_v\phi(\Delta h_v^{(t)})\right).
 $$
 
-$$
-\delta_{b,k}=\frac{1}{N_b}\sum_i
-\left\|h_{b,i}^{(k)}-h_{b,i}^{(k-1)}\right\|_2,\qquad
-z_{b,k}=[\mu_{b,k};\sigma_{b,k};\delta_{b,k}].
-$$
+节点网络 $\phi$ 为 `H → C → C`，图网络 $\rho$ 为 `C → C → 1`，隐藏层均使用 SiLU，
+末层为带偏置的线性层。`model.halting.hidden_dim` 指定宽度 $C$，默认 64。
+参数跨深度共享，输出对原子排列不变。初始到达概率为 1。每层的停止概率为到达概率乘以 sigmoid(score)，
+继续到下一层的概率为到达概率乘以 (1 − sigmoid(score))。末层接收剩余概率。
+在线推理在当前层停止概率首次严格超过校准阈值时退出，末层强制停止。
 
-均值和标准差均为 $d$ 维向量；$\odot 2$ 表示逐特征维平方。标准差使用总体方差
-（分母为 $N_b$，无无偏修正），$\epsilon=10^{-8}$，因此单节点图也能得到有限值。
-变化量 $\delta_{b,k}$ 是“各节点变化向量的 L2 范数再取均值”，为一个标量，
-用于提供相邻步更新幅度信息，并不直接证明预测已收敛。
-
-图级统计量输入两层 MLP，输出条件停止概率：
-
-$$
-q_{b,k}=\operatorname{sigmoid}
-\left(W_2\,\operatorname{SiLU}(W_1z_{b,k}+a_1)+a_2\right).
-$$
-
-| 项目 | 当前设计 |
+| 模式 | 用途与实际执行 |
 |---|---|
-| 输入维度 | 启用 delta 时为 $2d+1$，关闭时为 $2d$ |
-| 网络结构 | `Linear(input_dim, controller_dim) → SiLU → Linear(controller_dim, 1) → Sigmoid` |
-| 默认维度 | `model.hidden_dim=128`，`model.halting.hidden_dim=64`，即 `257 → 64 → 1` |
-| 输出 | 每个图一个标量 $q_{b,k}$；batch 中各图分别计算 |
-| delta 消融 | `model.halting.use_delta=false` 仅移除变化量输入，保留骨架残差连接 |
+| `random_depth` | 预测器训练。每个 batch 均匀采样一个深度，用该深度的归一化误差训练 |
+| `predictor_full` | 预测器验证。展开全部深度，按原单位的逐分子最优 MAE 选择 checkpoint |
+| `argmax` | 停止器训练与验证。计算全部预测与前 $K-1$ 个停止分数，选择概率最高的最浅层 |
+| `full` | 完整展开，按在线停止规则选层 |
+| `diagnostic` | 完整展开，按需导出各深度的表示快照 |
+| `hard` | 默认推理。在 eval 与 inference_mode/no_grad 下按分子退出，压缩后续计算的节点和边 |
 
-Controller 不输入原始坐标、标签、Oracle、性质 embedding 或人工复杂度指标。
-这些统计量对节点排列不变；由于当前骨架以原子特征和相对距离构造标量隐藏特征，
-停止决策也保持对整体平移、旋转和反射的不变性。几何信息可经骨架隐藏特征间接影响决策。
+## 最优停止路径的负对数似然
 
-$q_{b,k}$ 表示“已执行到第 $k$ 步且此前未停止”条件下的停止概率，
-不是直接对所有深度做 softmax。设 $S_{b,k}$ 为到达第 $k$ 步的剩余概率质量，则：
-
-$$
-S_{b,1}=1,\qquad
-p_{b,k}=S_{b,k}q_{b,k},\quad
-S_{b,k+1}=S_{b,k}(1-q_{b,k})\quad (k<K),
-$$
-
-$$
-p_{b,K}=S_{b,K}=\prod_{j=1}^{K-1}(1-q_{b,j}).
-$$
-
-因此 $p_{b,k}$ 是恰好在第 $k$ 步停止的概率，满足 $p_{b,k}\geq 0$、
-$\sum_{k=1}^{K}p_{b,k}=1$。末步直接设 $q_{b,K}=1$ 并接收全部剩余质量，
-不调用 controller 学习末步停止概率；$K=1$ 时退化为 $p_{b,1}=1$。
-例如 $q=(0.2,0.5,1)$ 对应 $p=(0.2,0.4,0.4)$。
-
-实现见 [HaltingController 与停止分布](../src/eqcompute/models/halting.py)、
-[AdaptiveExecution](../src/eqcompute/models/adaptiveExecution.py)。
-
-**Loss 设计**
-
-停止器阶段的训练目标是停止分布下的期望预测误差加停止分布熵正则。标签先转换为
-$\tilde y_b=(y_b-m)/s$，其中 $m$、$s$ 仅在训练集拟合。默认 `mad` 使用训练均值 $m$
-和平均绝对偏差 $s=\operatorname{mean}_{\mathrm{train}}|y-m|$
-（这里不是中位数绝对偏差）；`standard` 使用总体标准差，二者的 scale 均下限截断为
-$10^{-8}$；`none` 使用 $m=0,s=1$。所有深度的 $\hat y_{b,k}$ 都在同一标签尺度上监督，
-报告 MAE 时再将所选预测还原到原目标单位。
-
-对于含 $B$ 个分子的 batch，默认 `task.loss=mae`：
-
-$$
-\ell_{b,k}=|\hat y_{b,k}-\tilde y_b|,\qquad
-\mathcal{L}_{\mathrm{prediction}}
-=\frac{1}{B}\sum_{b=1}^{B}\sum_{k=1}^{K}p_{b,k}\ell_{b,k},
-$$
-
-$$
-\mathcal{L}
-=\mathcal{L}_{\mathrm{prediction}}-\beta H,\qquad
-H=-\frac{1}{B}\sum_{b=1}^{B}\sum_{k=1}^{K}p_{b,k}\log p_{b,k}.
-$$
-
-默认固定系数 `task.entropy_beta=0.01`，可通过 `task.entropy_beta=0` 关闭。
-系数必须为有限、非负数，不能是布尔值。熵针对每个样本的完整停止分布 $p$ 计算，
-再按 batch 平均；不是条件停止概率 $q$ 的熵，也不是 batch 平均分布的熵。
-使用自然对数，不除以 $\log K$；计算采用 `p * log(p.clamp_min(1e-12))`，
-零概率项贡献为零。熵项保持梯度，日志统计才 detach。
-`0.01` 是待验证的实验起始值，不保证消除停止分布坍缩。
-
-`task.loss=mse` 时仅将 $\ell_{b,k}$ 换为平方误差，停止分布保持相同定义。
-单性质预测张量形状为 `[B,K,1]`，标签为 `[B,1]`，停止质量为 `[B,K]`；
-实现先计算每个样本、每个深度的误差，再沿深度按 $p$ 加权，最后沿 batch 求均值：
-
-```text
-prediction_loss = mean_b sum_k p[b,k] * abs(y_k[b]-normalized_target[b])
-halting_entropy = -mean_b sum_k p[b,k] * log(max(p[b,k], 1e-12))
-entropy_loss = -entropy_beta * halting_entropy
-loss = prediction_loss + entropy_loss
-```
-
-这里优化的是停止分布下的**期望误差**，不是先混合预测再计算误差
-$|\sum_k p_{b,k}\hat y_{b,k}-\tilde y_b|$。例如目标为 2、两步预测为 0 和 4、
-停止质量各为 0.5 时，期望 MAE 为 2，而混合预测的 MAE 为 0；
-后者可能通过不同深度误差抵消，无法反映实际选择某一步输出时的误差。
-
-各深度误差相同时，调整停止质量不会改变 prediction_loss，但正系数的熵正则偏好
-更高熵的停止分布。总损失可能为负，不代表预测误差为负；比较预测质量应看 MAE
-和 prediction_loss。比较不同实验时需统一 normalization 和熵正则系数。
-
-停止器阶段完整展开到 $K$，不采样离散停止深度，也不通过 CDF 阈值选择反向传播。
-预测器（initializer、共享 backbone、readout/head）全部冻结，使用 eval 模式；
-仅 $p_{b,k}$ 保留对 controller 的梯度。Controller 根据固定预测器的各深度误差分配停止质量，
-无需 Oracle 停止标签或 REINFORCE。熵正则也仅更新 controller，当前目标不包含计算成本。
-
-预测器阶段每个 batch 均匀抽取一个深度 $k^\star\sim\mathrm{Uniform}\{1,\ldots,K\}$，
-整个 batch 执行到该深度，使用
-$\mathcal{L}_{\mathrm{predictor}}=\frac{1}{B}\sum_b\ell_{b,k^\star}$。
-此阶段不调用 controller，不加入熵正则，仅训练预测器。
-验证遍历全部深度，也不调用 controller；validation loss 为全部深度的归一化误差平均值。
-
-预测器的 `validation_mae` 为原单位下的逐分子最优深度误差：
-
-$$
-\mathrm{oracle\ MAE}=\frac1N\sum_b\min_{1\le k\le K}|s\hat y_{b,k}+m-y_b|.
-$$
-
-并列时取较浅深度。该值用于保存预测器 `best.pt`，它使用真实标签选层，
-是理想选层误差下限，不是实际可部署的推理性能。
-同时记录 `validation_mean_depth_mae`（所有分子、所有深度平均 MAE）、
-`validation_final_depth_mae`（末层 MAE）及 `validation_oracle_depth`。
-停止器阶段 validation 使用 `full` 模式和上述带熵正则的 loss，
-MAE 则使用 CDF 首次达到阈值的单层预测，不含熵项，也不是概率加权 MAE。
-
-实现见 [adaptive_loss 与训练阶段](../src/eqcompute/tasks/adaptiveRegression.py)、
-[标签变换](../src/eqcompute/tasks/targetTransform.py)；
-[手算损失与梯度测试](../tests/testHalting.py) 验证停止质量、逐样本加权和梯度。
-
-**训练与停止语义**
-
-使用 `task.phase=predictor` / `halting` 的两个独立训练配置，分别默认 1000 / 500 epochs。
-每阶段使用新的优化器及独立 cosine 周期，起始学习率沿用对应属性的现有设置。
-不再自动切换阶段，不保留旧联合训练模式或 `task.warmup_epochs`。
-停止器训练与验证完整展开，训练过程不声称节省消息传播计算。
-
-推理选择第一个 `sum_{j<=k}p_j >= threshold` 的深度，输出该步预测。
-已停止分子的节点和边从后续消息传播中移除；不是继续全 batch 计算后仅冻结特征。
-未达到阈值的分子在 Kmax 强制退出。
-
-| 模式 | 用途 | 计算 |
-|---|---|---|
-| `random_depth` | 预测器随机深度训练 | 执行到抽中的深度 |
-| `predictor_full` | 预测器验证 | 全部执行，用预测 trace 收集各层输出，不调用停止器 |
-| `full` | 停止器训练和 validation 损失 | 全部执行；同时按 CDF 选择 hard 输出计算 MAE |
-| `diagnostic` | 离线轨迹分析 | 全部执行，提供逐深度预测和概率 |
-| `hard` | 实际推理 | 批内压缩 active graphs，必须在 eval + no_grad/inference_mode 下运行 |
-
-普通 `model.eval()` 推理默认 hard。完整 trace 必须显式指定 diagnostic；打开 trace 不会
-悄悄改变计算协议。full/diagnostic 总是保留全部逐层预测用于损失，不受 trace 深度选择影响；
-trace 的 depth 选择只控制 detached 表示快照。hard 不伪造未执行的未来预测或完整停止分布。
+每个分子的目标层是物理单位下绝对误差最小的第一层。设该层为 t，训练损失为
+−log(p_t)。对目标层之前的 logits 计算标签为 0 的 BCE，对目标层的 logit
+计算标签为 1 的 BCE。每条路径求和，再对分子取平均。目标在末层时只监督前面的继续决定。
+K=1 时损失为零，命中率为 1。
 
 **训练示例**
 
@@ -203,9 +65,9 @@ python scripts/train.py experiment=qm9_adaloop_egnn_halting task.target=mu \
 
 `init_from` 必须指向预测器阶段的 checkpoint，可指定 `best.pt` 或 `last.pt`。
 只迁移预测器权重及归一化参数，不复制停止器、优化器、scheduler、epoch 或历史最佳指标。
-来源阶段、模型配置、目标属性、归一化设置和数据划分必须匹配；
+来源阶段、预测主干、最大深度、目标属性、归一化设置和数据划分必须匹配；
 输出 metadata 记录来源路径与 SHA256。停止器无 `init_from` 或 `resume` 时直接报错。
-例如关闭停止器熵正则可在第二条命令追加 `task.entropy_beta=0`。
+已有预测器 checkpoint 可用于 `init_from`，包括曾配置 CDF 的预测器阶段。
 
 本地真实 QM9 短程验收：
 
@@ -222,7 +84,7 @@ python scripts/smokeAdaLoop.py --data-root data/qm9 --device auto
 **Checkpoint 与日志**
 
 `last.pt` 每 epoch 保存 model/controller、optimizer、scheduler、task 阶段、transform 和 RNG。
-两个阶段均从第一轮起选择 `best.pt`：预测器按 oracle validation MAE，停止器按 CDF MAE。
+两个阶段均从第一轮起选择 `best.pt`：预测器按 oracle validation MAE，停止器按最高 validation_argmax_accuracy（并列保留最早一轮）。
 同阶段恢复使用对应配置，保留原运行的配置覆盖参数，例如：
 
 ```bash
@@ -232,15 +94,24 @@ python scripts/train.py experiment=qm9_adaloop_egnn_halting \
   resume=outputs/<halting_run>/checkpoints/last.pt
 ```
 
-`resume` 与 `init_from` 互斥。恢复时保持模型、数据、task（含 phase 和 entropy_beta）、
+`resume` 与 `init_from` 互斥。恢复时保持模型、数据、task（含 phase）、
 优化器及 cosine 周期一致；恢复停止器时不需要重新提供第一阶段文件。
 旧联合训练 checkpoint 不兼容，不实现从旧 Loop 权重迁移。
 
 `metrics.csv` 的指标按样本数加权。两个阶段分别记录在各自运行目录中。
-总损失满足 `loss = prediction_loss + entropy_loss`，预测器阶段 entropy_loss 恒为 0。
-停止器额外记录 expected_depth、halt_depth、executed_depth、首步/末步停止比例与分布熵。
-expected_depth 是 soft 期望，halt_depth 是 CDF 选择结果，executed_depth 是实际执行长度。
-两个阶段的 validation 都完整展开，因此 executed_depth=Kmax。
+停止器阶段的 `loss` 是最优路径 NLL（自然对数）。训练和逐轮验证的
+`argmax_accuracy` 和 `argmax_mae` 均按非条件停止概率最大的最浅层计算。
+`oracle_mae` 是逐分子最小绝对误差的均值。`train_executed_depth` 记录训练完整展开的深度 K。
+
+训练结束时，最佳权重在验证集上完整展开一次，
+扫描 `trainer.halting_threshold_grid`（Hydra 支持整列表覆盖）。
+命中数相同时优先选择总停止深度较小、随后阈值较小的方案。
+`validation_threshold_sweep.csv` 记录各候选的指标，`best.pt` 的 `calibration` 保存选定阈值。
+预测导出和诊断使用该阈值。独立测试命令将结果写入运行目录的 `test_halting_metrics.json`。
+
+```bash
+python scripts/evalHalting.py --checkpoint outputs/HALTING_RUN/checkpoints/best.pt --device cuda:0
+```
 
 **预测、Oracle 与结构指标**
 
@@ -252,8 +123,8 @@ python scripts/predict.py --checkpoint outputs/<run>/checkpoints/best.pt \
 
 上述停止推理示例应使用停止器阶段 checkpoint；预测器阶段的停止器尚未训练。
 自适应默认输出 `test_best_adaptive.csv`，一行对应一个分子，含 hard 预测与停止/执行深度。
-diagnostic 输出 `validation_best_diagnostic_by_depth.csv`，含 y_k、q、p、survival、soft E[K]。
-所有文件保存 checkpoint 哈希、split ID、CDF 阈值和执行模式。
+diagnostic 输出 `validation_best_diagnostic_by_depth.csv`，含逐层预测、stop_probability 和 stop_score，末轮强制退出时该分数留空。
+所有文件保存 checkpoint 哈希、split ID、checkpoint 的停止策略与阈值 和执行模式。
 旧 fixed checkpoint 仍输出原 `*_by_depth.csv`；`evalDepth.py` 仅汇总 fixed 模型。
 
 M0 固定轨迹或 adaptive diagnostic 轨迹均可离线计算 Oracle：
@@ -286,6 +157,6 @@ python -m pytest -q
 python -m ruff check src tests scripts
 ```
 
-测试覆盖概率/手算损失、梯度、controller 注册、共享参数、对称性、单节点图、CDF 停止、
+测试覆盖可手算的路径 NLL、梯度、controller 注册、共享参数、对称性、单节点图、单层概率越阈停止、
 CPU/CUDA 非连续图压缩、实际算子工作量、阶段切换、断点恢复、配置归一化切换、
 预测/分析 provenance，以及原有模型和固定深度回归。结果见 [验收记录](../VALIDATION.md)。

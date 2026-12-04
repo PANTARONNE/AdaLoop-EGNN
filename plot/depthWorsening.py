@@ -8,9 +8,9 @@ import matplotlib
 import numpy as np
 
 if __package__:
-    from .depthComplexity import _ensure_arial
+    from .depthComplexity import _ensure_arial, valid_policy
 else:
-    from depthComplexity import _ensure_arial
+    from depthComplexity import _ensure_arial, valid_policy
 
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.ticker import PercentFormatter  # noqa: E402
@@ -45,14 +45,13 @@ def read_table(path):
     if maximum < 2 or count < 1 or metadata["split"] not in ("validation", "test"):
         raise ValueError("Invalid maximum depth, sample count or split")
     for key, expected in {
-        "execution_mode": "diagnostic", "inference_rule": "cdf",
+        "execution_mode": "diagnostic",
         "error_metric": "absolute_error", "error_units": "original",
         "comparison": "strict_greater", "population": "all",
     }.items():
         if metadata[key] != expected:
             raise ValueError(f"Unexpected analysis protocol: {key}")
-    threshold = float(metadata["threshold"])
-    if not np.isfinite(threshold) or not 0 < threshold <= 1:
+    if not valid_policy(metadata):
         raise ValueError("Invalid adaptive policy settings")
     rows.sort(key=lambda row: int(row["depth"]))
     if [int(row["depth"]) for row in rows] != list(range(1, maximum)):

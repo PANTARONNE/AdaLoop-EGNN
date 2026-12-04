@@ -11,12 +11,19 @@ from eqcompute.models.iterative import build_egnn
 from eqcompute.models.trace import TraceSpec
 
 
-class SizeHazards(nn.Module):
+class SizeScores(nn.Module):
     """Test-only prescribed stops: N=3 -> 1; N=5 -> 2; others -> 4."""
 
-    def forward(self, current, previous, graph):
-        counts = torch.bincount(graph.batch_index, minlength=graph.num_graphs)
-        return torch.where(counts == 3, 0.8, torch.where(counts == 5, 0.3, 0.02))
+    def __init__(self):
+        super().__init__()
+        self.step = 0
+
+    def forward(self, delta, batch_index, num_graphs):
+        self.step += 1
+        counts = torch.bincount(batch_index, minlength=num_graphs)
+        stop = (counts == 3) | ((counts == 5) & (self.step == 2))
+        return torch.where(stop, 2., -2.)
+
 
 
 @pytest.mark.parametrize("device", [
@@ -27,13 +34,14 @@ class SizeHazards(nn.Module):
 def test_compact_matches_full_and_skips_real_message_work(adaptive_config, batch, device):
     batch = batch.to(device)
     model = build_egnn(adaptive_config.model, "mu").to(device).eval()
-    model.execution.controller = SizeHazards()
+    model.execution.controller = SizeScores()
     work = []
     hook = model.operators.at(1).register_forward_pre_hook(
         lambda _, args: work.append((len(args[0].node_features), args[0].edge_index.shape[1]))
     )
     with torch.inference_mode():
         reference = model(batch.graph, PropertyContext("mu"), execution_mode="diagnostic")
+        model.execution.controller = SizeScores()
         work.clear()
         hard = model(batch.graph, PropertyContext("mu"))
     hook.remove()
@@ -42,9 +50,28 @@ def test_compact_matches_full_and_skips_real_message_work(adaptive_config, batch
     assert work == [(13, 38), (10, 32), (5, 12), (5, 12)]
     assert reference.adaptive.executed_depth.tolist() == [4] * 4
     assert hard.adaptive.executed_depth.tolist() == [1, 2, 4, 4]
-    assert hard.adaptive.expected_depth is None
-    assert hard.adaptive.stop_probabilities is None
+    assert hard.adaptive.stop_scores is None
     assert hard.adaptive.valid_depth_mask.sum(1).tolist() == [1, 2, 4, 4]
+
+
+def test_argmax_uses_full_probability_mass_without_threshold(adaptive_config, batch, monkeypatch):
+    adaptive_config.model.execution.depth = 2
+    model = build_egnn(adaptive_config.model, "mu").eval()
+    model.execution.threshold = 0.25
+    logits = torch.tensor([0.5, 0.4, 0.7, 0.3]).logit()
+    monkeypatch.setattr(model.execution, "_score", lambda *args: logits)
+    context = PropertyContext("mu")
+    with torch.inference_mode():
+        threshold = model(batch.graph, context, execution_mode="full")
+        argmax = model(batch.graph, context, execution_mode="argmax")
+    torch.testing.assert_close(argmax.adaptive.stop_probabilities,
+                               threshold.adaptive.stop_probabilities)
+    assert threshold.adaptive.halt_depth.tolist() == [1, 1, 1, 1]
+    assert argmax.adaptive.halt_depth.tolist() == [1, 2, 1, 2]
+    assert argmax.adaptive.executed_depth.tolist() == [2] * 4
+    expected = torch.stack([argmax.predictions_by_depth[depth][i]
+                            for i, depth in enumerate([1, 2, 1, 2])])
+    torch.testing.assert_close(argmax.prediction, expected)
 
 
 def test_controller_registered_shared_gradients_and_depth_capacity(adaptive_config, batch):
@@ -52,9 +79,7 @@ def test_controller_registered_shared_gradients_and_depth_capacity(adaptive_conf
     names = dict(model.named_parameters())
     assert any(name.startswith("execution.controller.") for name in names)
     output = model(batch.graph, PropertyContext("mu"))
-    loss = (output.adaptive.stop_probabilities * torch.stack([
-        value.square().flatten() for value in output.predictions_by_depth.values()
-    ], 1)).sum()
+    loss = output.adaptive.stop_scores.sum() + output.prediction.sum()
     loss.backward()
     for module in (model.execution.controller, model.operators.at(1), model.head):
         assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in module.parameters())
@@ -76,7 +101,7 @@ def test_adaptive_symmetries_and_batch_isolation(adaptive_config, batch, samples
             changed = model(transformed, PropertyContext("mu"), execution_mode="diagnostic")
             torch.testing.assert_close(original.prediction, changed.prediction)
             torch.testing.assert_close(
-                original.adaptive.stop_probabilities, changed.adaptive.stop_probabilities
+                original.adaptive.stop_scores, changed.adaptive.stop_scores
             )
             assert torch.equal(original.adaptive.halt_depth, changed.adaptive.halt_depth)
         permutation = torch.randperm(len(graph.positions))
@@ -121,7 +146,7 @@ def test_modes_do_not_mutate_policy_and_single_step(adaptive_config, batch):
         hard = model(batch.graph, PropertyContext("mu"))
         torch.testing.assert_close(full.prediction, hard.prediction)
         assert hard.adaptive.mode == "hard"
-        torch.testing.assert_close(full.adaptive.stop_probabilities, torch.ones(4, 1))
+        assert full.adaptive.stop_scores.shape == (4, 0)
         with pytest.raises(ValueError, match="diagnostic"):
             model(batch.graph, PropertyContext("mu"), trace=TraceSpec(predictions=True))
     with pytest.raises(ValueError, match="inference_mode"):
@@ -129,8 +154,7 @@ def test_modes_do_not_mutate_policy_and_single_step(adaptive_config, batch):
 
 
 @pytest.mark.parametrize("field,value", [
-    ("weight_tying", False), ("execution.depth", 0), ("execution.threshold", 0),
-    ("execution.threshold", float("nan")), ("execution.inference_rule", "hazard"),
+    ("weight_tying", False), ("execution.depth", 0), ("halting.hidden_dim", 0),
 ])
 def test_invalid_adaptive_config(adaptive_config, field, value):
     from omegaconf import OmegaConf

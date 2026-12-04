@@ -1,24 +1,44 @@
-"""Shared EGNN execution: random-depth prediction training, exact expectation, or online exit."""
-
-import math
+"""Shared EGNN execution for random-depth training, full score trajectories and online exit."""
 
 import torch
 from torch import nn
 
 from eqcompute.models.activeGraphs import select_graphs
 from eqcompute.models.execution import FixedDepthExecution
-from eqcompute.models.halting import HaltingController, cdf_depth, stopping_distribution
+from eqcompute.models.halting import HaltingController, LegacyCDFController
 from eqcompute.models.trace import AdaptiveInfo, ModelOutput, snapshot
 
 
 class AdaptiveExecution(nn.Module):
-    def __init__(self, depth, hidden_dim, controller_dim=64, threshold=0.5, use_delta=True):
+    def __init__(self, depth, hidden_dim, controller_dim=64, *,
+                 inference_rule="stop_probability", threshold=0.5, use_delta=True):
         super().__init__()
         FixedDepthExecution(depth)  # Reuse the fixed-policy depth contract.
-        if not math.isfinite(threshold) or not 0 < threshold < 1:
-            raise ValueError("threshold must lie strictly between 0 and 1")
-        self.depth, self.threshold = depth, float(threshold)
-        self.controller = HaltingController(hidden_dim, controller_dim, use_delta)
+        self.depth = depth
+        self.inference_rule = inference_rule
+        self.threshold = threshold
+        if inference_rule == "cdf":
+            self.controller = LegacyCDFController(hidden_dim, controller_dim, use_delta)
+        else:
+            self.controller = HaltingController(hidden_dim, controller_dim)
+
+    def _score(self, current, previous, graph):
+        if self.inference_rule == "cdf":
+            return self.controller(current, previous, graph)
+        return self.controller(current - previous, graph.batch_index, graph.num_graphs)
+
+    @staticmethod
+    def _probability_step(score, reach):
+        conditional = score.sigmoid()
+        return reach * conditional, reach * (1 - conditional)
+
+    def _should_stop(self, score, probability, remaining):
+        if self.inference_rule == "first_nonnegative":
+            return score >= 0
+        if self.inference_rule == "cdf":
+            return remaining <= 1 - self.threshold
+        # Compare the stored mass to the configured (Python double) threshold.
+        return probability.double() > self.threshold
 
     def run(
         self, initializer, operators, readout, head, graph, context, trace, *, execution_mode=None
@@ -31,7 +51,7 @@ class AdaptiveExecution(nn.Module):
             return FixedDepthExecution(self.depth).run(
                 initializer, operators, readout, head, graph, context, trace
             )
-        if mode not in ("random_depth", "full", "diagnostic", "hard"):
+        if mode not in ("random_depth", "full", "argmax", "diagnostic", "hard"):
             raise ValueError(f"Unknown adaptive execution mode: {mode}")
         if mode == "random_depth":
             if not self.training:
@@ -53,16 +73,23 @@ class AdaptiveExecution(nn.Module):
                 raise ValueError("Full traces require execution_mode='diagnostic'")
             return self._hard(initializer, operators, readout, head, graph, context)
         state = initializer.initialize(graph)
-        predictions, records, hazards = {}, {}, []
+        predictions, records, scores = {}, {}, []
+        probabilities = []
+        reach = state.node_features.new_ones(graph.num_graphs)
+        depths = torch.full((graph.num_graphs,), self.depth, device=reach.device, dtype=torch.long)
         for depth in range(1, self.depth + 1):
             previous = state.node_features
             state = operators.at(depth)(state, graph)
             representation = readout(state, graph)
             predictions[depth] = head(representation, context)
-            hazards.append(
-                self.controller(state.node_features, previous, graph)
-                if depth < self.depth else state.node_features.new_ones(graph.num_graphs)
-            )
+            if depth < self.depth:
+                score = self._score(state.node_features, previous, graph)
+                scores.append(score)
+                probability, reach = self._probability_step(score, reach)
+                probabilities.append(probability)
+                if mode != "argmax":
+                    stop = self._should_stop(score, probability, reach)
+                    depths = torch.where(stop & (depths == self.depth), depth, depths)
             if trace.selects(depth):
                 record = {}
                 for enabled, key, value in (
@@ -74,15 +101,18 @@ class AdaptiveExecution(nn.Module):
                         record[key] = snapshot(value)
                 if record:
                     records[depth] = record
-        q = torch.stack(hazards, 1)
-        p = stopping_distribution(q)
-        depths = cdf_depth(p, self.threshold)
-        steps = torch.arange(1, self.depth + 1, device=p.device)
         values = torch.stack(list(predictions.values()), 1)
-        prediction = values[torch.arange(graph.num_graphs, device=p.device), depths - 1]
+        stop_scores = torch.stack(scores, 1) if scores else values.new_empty((graph.num_graphs, 0))
+        probabilities.append(reach)
+        stop_probabilities = torch.stack(probabilities, dim=1)
+        if mode == "argmax":
+            # The first maximum is the shallowest depth, including the final layer's mass.
+            depths = stop_probabilities.argmax(dim=1) + 1
+        prediction = values[torch.arange(graph.num_graphs, device=values.device), depths - 1]
         info = AdaptiveInfo(
             mode, depths, torch.full_like(depths, self.depth),
-            torch.ones_like(p, dtype=torch.bool), q, p, (p * steps).sum(1),
+            torch.ones_like(values[:, :, 0], dtype=torch.bool), stop_scores,
+            stop_probabilities,
         )
         return ModelOutput(prediction, predictions, records, info)
 
@@ -90,24 +120,19 @@ class AdaptiveExecution(nn.Module):
         state = initializer.initialize(graph)
         count, device = graph.num_graphs, graph.positions.device
         active_ids = torch.arange(count, device=device)
-        survival = state.node_features.new_ones(count)
-        # Sum masses in the same order as the full reference CDF.
-        cumulative = torch.zeros_like(survival)
         result = state.node_features.new_empty(count, 1)
         depths = torch.empty(count, device=device, dtype=torch.long)
+        reach = result.new_ones(count)
         for depth in range(1, self.depth + 1):
             previous = state.node_features
             state = operators.at(depth)(state, graph)
             prediction = head(readout(state, graph), context)
-            q = (
-                self.controller(state.node_features, previous, graph)
-                if depth < self.depth else survival.new_ones(graph.num_graphs)
-            )
-            cumulative = cumulative + survival * q
-            survival = survival * (1 - q)
-            stop = cumulative >= self.threshold
             if depth == self.depth:
-                stop = torch.ones_like(stop)
+                stop = torch.ones_like(active_ids, dtype=torch.bool)
+            else:
+                score = self._score(state.node_features, previous, graph)
+                probability, reach = self._probability_step(score, reach)
+                stop = self._should_stop(score, probability, reach)
             result[active_ids[stop]] = prediction[stop]
             depths[active_ids[stop]] = depth
             keep = ~stop
@@ -116,6 +141,6 @@ class AdaptiveExecution(nn.Module):
             if stop.any():
                 state, graph = select_graphs(state, graph, keep)
                 active_ids = active_ids[keep]
-                survival, cumulative = survival[keep], cumulative[keep]
+                reach = reach[keep]
         valid = torch.arange(1, self.depth + 1, device=device)[None] <= depths[:, None]
         return ModelOutput(result, adaptive=AdaptiveInfo("hard", depths, depths.clone(), valid))

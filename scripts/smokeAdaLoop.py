@@ -11,6 +11,7 @@ from hydra import compose, initialize_config_dir
 from eqcompute.application import train
 from eqcompute.evaluation.adaptiveWriter import write_adaptive_predictions
 from eqcompute.evaluation.predict import load_evaluation
+from eqcompute.evaluation.thresholdSweep import replay_thresholds
 from eqcompute.metrics.regression import RegressionMetrics
 from eqcompute.training.checkpoint import load_checkpoint
 
@@ -56,6 +57,9 @@ def run_smoke(data_root, output_root, device="auto", normalization="mad"):
             full = task.predict(model, batch, execution_mode="diagnostic")
             hard = task.predict(model, batch, execution_mode="hard")
             torch.testing.assert_close(full.prediction, hard.prediction, atol=1e-5, rtol=1e-5)
+            thresholds = full.prediction.new_tensor([model.execution.threshold], dtype=torch.double)
+            replay = replay_thresholds(full.adaptive.stop_probabilities, thresholds)[0] + 1
+            torch.testing.assert_close(replay, hard.adaptive.halt_depth)
             if not torch.equal(full.adaptive.halt_depth, hard.adaptive.halt_depth):
                 raise AssertionError("Compact and full stopping depths differ")
             maximum_difference = max(
@@ -69,6 +73,13 @@ def run_smoke(data_root, output_root, device="auto", normalization="mad"):
         )
     with (output / "predictions/test_best_adaptive.csv").open() as handle:
         rows = list(csv.DictReader(handle))
+    with (output / "metrics.csv").open() as handle:
+        best_row = max(
+            csv.DictReader(handle), key=lambda row: float(row["validation_argmax_accuracy"])
+        )
+    best = load_checkpoint(checkpoint_path)
+    assert best["epoch"] + 1 == int(best_row["epoch"])
+    assert best["best_value"] == float(best_row["validation_argmax_accuracy"])
     summary = {
         **metadata, "predictor_epochs": 1, "halting_epochs": 2,
         "predictor_output": str(predictor_output),
@@ -76,7 +87,10 @@ def run_smoke(data_root, output_root, device="auto", normalization="mad"):
         "predictor_unchanged": True,
         "train_samples": 128, "validation_samples": 32, "test_samples": 32,
         "normalization": normalization,
-        "validation_mae": load_checkpoint(checkpoint_path)["best_value"],
+        "validation_mae": best["calibration"]["mae"],
+        "validation_halt_accuracy": best["calibration"]["halt_accuracy"],
+        "threshold": model.execution.threshold,
+        "validation_argmax_accuracy": best["best_value"],
         "purpose": "local_real_data_acceptance",
         "test": metric.compute(), "max_normalized_full_hard_difference": maximum_difference,
         "halting_consistency": 1.0,

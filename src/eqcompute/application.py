@@ -15,7 +15,7 @@ from eqcompute.data.collate import collate_molecules
 from eqcompute.factories import DATASETS, MODELS, TASKS, construct
 from eqcompute.metrics.regression import RegressionMetrics
 from eqcompute.tasks.targetTransform import TargetTransform
-from eqcompute.training.checkpoint import seed_everything
+from eqcompute.training.checkpoint import require_current_controller, seed_everything
 from eqcompute.training.initialization import initialize_halting
 from eqcompute.training.optim import build_optimizer
 from eqcompute.training.trainer import Trainer
@@ -80,6 +80,7 @@ def train(config):
     if adaptive and config.task.phase == "halting" and not (config.init_from or config.resume):
         raise ValueError("The halting phase requires init_from or resume")
     # Construct and validate model before downloading data.
+    require_current_controller(config)
     model = construct(MODELS, config.model.name, config.model, config.task.target).to(device)
     config.dataset.root = str(Path(config.dataset.root).resolve())
     bundle = construct(DATASETS, config.dataset.name, config.dataset, config.task.target)

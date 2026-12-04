@@ -56,7 +56,13 @@ def test_egnn_backbone_presets_use_local_pyg_qm9(preset):
     construct(MODELS, config.model.name, config.model, config.task.target)
     assert config.task.normalization == "mad"
     if config.task.name == "adaptive_regression":
-        assert config.task.entropy_beta == 0.01
+        assert "entropy_beta" not in config.task
+        assert "threshold" not in config.model.execution
+        assert list(config.trainer.halting_threshold_grid) == [
+            0.01, 0.03, 0.05, 0.07, 0.08, 0.09, 0.10, 0.12, 0.15, 0.20, 0.30, 0.50,
+        ]
+        assert config.model.execution.inference_rule == "stop_probability"
+        assert set(config.model.halting) == {"hidden_dim"}
         assert "warmup_epochs" not in config.task
         if not preset.endswith("smoke"):
             expected = "halting" if preset.endswith("halting") else "predictor"

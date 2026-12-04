@@ -48,3 +48,4 @@ class TaskResult:
     num_graphs: int
     # Per-graph means; None denotes an unavailable statistic.
     statistics: dict[str, float | None] = field(default_factory=dict)
+    skip_backward: bool = False  # Forced single-depth stop has no trainable decision.

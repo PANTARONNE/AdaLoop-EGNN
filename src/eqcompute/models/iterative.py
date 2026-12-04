@@ -3,6 +3,7 @@ from torch import nn
 from eqcompute.models.adaptiveExecution import AdaptiveExecution
 from eqcompute.models.backbones.EGNN import EGNNInitializer, EGNNReadout, EGNNStep
 from eqcompute.models.execution import FixedDepthExecution
+from eqcompute.models.halting import stop_policy
 from eqcompute.models.heads import PredictionHead
 from eqcompute.models.operators import OperatorBank
 from eqcompute.models.trace import TraceSpec
@@ -49,11 +50,9 @@ def build_egnn(config, property_name):
     if config.execution.name == "adaptive":
         if not config.weight_tying:
             raise ValueError("Adaptive EGNN requires weight_tying=true")
-        if config.execution.inference_rule != "cdf":
-            raise ValueError("Only cdf inference is supported")
         execution = AdaptiveExecution(
             config.execution.depth, config.hidden_dim, config.halting.hidden_dim,
-            config.execution.threshold, config.halting.use_delta,
+            use_delta=config.halting.get("use_delta", True), **stop_policy(config.execution),
         )
     else:
         execution = FixedDepthExecution(config.execution.depth)

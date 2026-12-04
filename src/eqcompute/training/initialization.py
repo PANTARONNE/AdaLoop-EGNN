@@ -9,6 +9,16 @@ from eqcompute.tasks.targetTransform import TargetTransform
 from eqcompute.training.checkpoint import load_checkpoint
 
 
+def _predictor_config(model_config):
+    execution = {
+        key: value for key, value in model_config["execution"].items()
+        if key not in ("inference_rule", "threshold")
+    }
+    return {key: value for key, value in model_config.items() if key != "halting"} | {
+        "execution": execution
+    }
+
+
 def initialize_halting(path, model, task, config, metadata):
     path = Path(path).resolve()
     checkpoint = load_checkpoint(path)
@@ -18,7 +28,7 @@ def initialize_halting(path, model, task, config, metadata):
         raise ValueError("init_from requires a predictor checkpoint and a halting destination")
     if checkpoint["task"].get("phase") != "predictor":
         raise ValueError("init_from checkpoint task phase mismatch")
-    if saved["model"] != current["model"]:
+    if _predictor_config(saved["model"]) != _predictor_config(current["model"]):
         raise ValueError("init_from model configuration mismatch")
     for key in ("name", "target", "normalization"):
         if saved["task"][key] != current["task"][key]:

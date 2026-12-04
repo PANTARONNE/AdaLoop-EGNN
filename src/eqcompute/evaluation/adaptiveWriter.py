@@ -13,7 +13,7 @@ SUMMARY_FIELDS = [
     key for key in FIELDS if key != "readout_depth"
 ] + POLICY_FIELDS + ["halt_depth", "executed_depth"]
 DIAGNOSTIC_FIELDS = FIELDS + POLICY_FIELDS + [
-    "q", "p", "survival", "expected_depth", "halt_depth", "executed_depth", "valid_depth",
+    "stop_score", "stop_probability", "halt_depth", "executed_depth", "valid_depth",
 ]
 
 
@@ -32,7 +32,8 @@ def write_adaptive_predictions(
     seen, count = set(), 0
     policy = {
         "execution_mode": mode,
-        "inference_rule": "cdf", "threshold": model.execution.threshold,
+        "inference_rule": model.execution.inference_rule,
+        "threshold": model.execution.threshold,
     }
     try:
         with temporary.open("w", newline="", encoding="utf-8") as handle:
@@ -55,9 +56,10 @@ def write_adaptive_predictions(
                     {None: output.prediction} if mode == "hard" else output.predictions_by_depth
                 )
                 if mode == "diagnostic":
-                    q, p = info.halting_probabilities.cpu(), info.stop_probabilities.cpu()
-                    survival = 1 - torch.cat([p.new_zeros(p.shape[0], 1), p[:, :-1].cumsum(1)], 1)
-                    expected = info.expected_depth.cpu().tolist()
+                    scores = info.stop_scores.cpu()
+                    probabilities = info.stop_probabilities.cpu()
+                    if not torch.isfinite(scores).all() or not torch.isfinite(probabilities).all():
+                        raise FloatingPointError("Non-finite stop score")
                 for depth, normalized in predictions.items():
                     values = task.transform.decode(normalized).flatten().cpu()
                     if not torch.isfinite(values).all():
@@ -73,10 +75,12 @@ def write_adaptive_predictions(
                         }
                         if mode == "diagnostic":
                             row.update(
-                                readout_depth=depth, q=q[index, depth - 1].item(),
-                                p=p[index, depth - 1].item(),
-                                survival=survival[index, depth - 1].item(),
-                                expected_depth=expected[index], valid_depth=True,
+                                readout_depth=depth, valid_depth=True,
+                                stop_probability=probabilities[index, depth - 1].item(),
+                                stop_score=(
+                                    scores[index, depth - 1].item()
+                                    if depth <= scores.shape[1] else None
+                                ),
                             )
                         writer.writerow(row)
                         count += 1

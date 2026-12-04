@@ -78,7 +78,7 @@ python scripts/train.py experiment=qm9_adaloop_egnn_halting task.target=mu \
   init_from=outputs/PREDICTOR_RUN/checkpoints/best.pt
 ```
 
-两个阶段分别生成运行目录，不会根据 epoch 自动切换。最大深度、模型、目标属性、归一化设置和数据划分需匹配；
+两个阶段分别生成运行目录，不会根据 epoch 自动切换。最大深度、预测主干、目标属性、归一化设置和数据划分需匹配；
 若第一阶段覆盖了这些参数，第二阶段需使用相同设置。
 
 第一阶段训练 initializer、共享 EGNN、readout 和预测 head，停止器被冻结且不参与前向计算。
@@ -91,25 +91,31 @@ python scripts/train.py experiment=qm9_adaloop_egnn_halting task.target=mu \
 | `validation_mean_depth_mae` | 所有分子、所有深度的平均绝对误差 |
 | `validation_final_depth_mae` | 全部使用第 K 层预测的 MAE |
 | `validation_oracle_depth` | 每个分子最优深度的平均值，并列时选择较浅层 |
-| `validation_loss` | 所有深度归一化误差的平均值，无熵项 |
+| `validation_loss` | 所有深度归一化误差的平均值 |
 
 第一阶段的 `validation_mae` 是 **oracle MAE**，使用真实标签选层，是理想选层的误差下限。
 
-第二阶段固定整个预测器及其状态，只更新停止器。训练完整展开到 K，保留原停止概率加权误差与熵正则：
+第二阶段固定预测器。停止器接收相邻轮次的原子特征差分，按分子求和后输出分数。
+每层的停止概率是到达该层的概率与当前条件停止概率的乘积，末层接收剩余概率。
 
-```text
-loss = mean_i sum_k p[i,k] * abs(z_pred[i,k] - z_target[i])
-       - entropy_beta * mean_i H(p[i])
-```
-
-`z` 为归一化目标或预测，`p` 为各深度的停止概率质量，`task.entropy_beta` 默认 `0.01`，可设为 `0`。
-验证每个分子取停止概率 CDF 首次达到 `model.execution.threshold=0.5` 的深度，
-将该层预测还原到原单位后统计 `validation_mae`，并据此选模。
-该指标不含熵项。两阶段 `validation_mae` 的选层方式不同，比较结果时需注明阶段。
+训练和逐轮验证完整展开到第 K 层，按逐分子最浅最优层的停止路径计算负对数似然。
+逐轮的 `argmax_accuracy` 和 `argmax_mae` 使用停止概率最高的层，并列取最浅层。
+`oracle_mae` 记录每个分子的最小绝对误差的均值。`validation_argmax_accuracy` 用于保存停止器的 `best.pt`，
+并列时保留最早轮次。损失定义见 [AdaLoop 说明](docs/AdaLoopEGNN.md)。
 
 `init_from` 可指定第一阶段的 `best.pt` 或 `last.pt`，只复制预测器权重和归一化参数；
 停止器重新初始化，优化器、cosine 周期、epoch 和历史最佳指标均重新开始。
 来源路径和 SHA256 记录在 metadata 中。停止器阶段必须提供 `init_from` 或同阶段 `resume`。
+
+训练结束后，最佳权重在验证集上完整展开一次，扫描 `trainer.halting_threshold_grid`（Hydra 支持整列表覆盖）。
+在线规则在某层的停止概率首次严格超过阈值时退出，末层强制停止。
+命中数相同时优先选择总停止深度较小、随后阈值较小的方案。
+`validation_threshold_sweep.csv` 记录各候选的指标，`best.pt` 的 `calibration` 保存选定阈值。
+预测导出和诊断使用该阈值。独立测试命令将结果写入运行目录的 `test_halting_metrics.json`。
+
+```bash
+python scripts/evalHalting.py --checkpoint outputs/HALTING_RUN/checkpoints/best.pt --device cuda:0
+```
 
 ### 基线与逐深度诊断
 
@@ -210,7 +216,7 @@ python scripts/predict.py --checkpoint outputs/HALTING_RUN/checkpoints/best.pt \
 
 默认 `hard` 模式实际提前退出，已停止分子的节点和边从后续计算中移除，
 输出 `test_best_adaptive.csv`。`diagnostic` 完整展开所有深度，
-输出 `validation_best_diagnostic_by_depth.csv`，含逐层预测、停止概率及深度统计。
+输出 `validation_best_diagnostic_by_depth.csv`，含逐层预测、stop_probability、停止分数（末轮留空）及深度统计。
 预测器阶段的停止器尚未训练，其停止结果不作为推理性能报告。
 
 预测支持 `--device auto|cpu|cuda:0`、`--batch-size` 和 `--overwrite`；已有输出默认拒绝覆盖。
@@ -259,7 +265,7 @@ python scripts/evalDepth.py --sweep-dir outputs/_depth_sweeps/BATCH_ID --device 
 
 按深度输出各 seed 的 validation/test MAE 均值和样本标准差，test 使用最终训练深度的预测。
 有效测试预测缓存会复用；缺失时重新评估。失败或不完整任务会说明并跳过，有跳过任务时返回非零退出码。
-该汇总入口不处理 AdaLoop 的 oracle/CDF 指标。
+该汇总入口不处理 AdaLoop 的 oracle 和在线停止指标。
 
 ## 分子深度分析与绘图
 
@@ -279,7 +285,7 @@ python scripts/depthWorsening.py --run-dir outputs/HALTING_RUN
 | `analysis/depth_worsening/validation/` | `depth_worsening.csv`、`summary.json` |
 
 复杂度包括总原子数、重原子数、等权回转半径、元素种类数和元素熵。
-`oracle_depth` 按逐分子最小预测误差选择，平局取较浅层；`halt_depth` 按 CDF 阈值选择。
+`oracle_depth` 按逐分子最小预测误差选择，平局取较浅层；`halt_depth` 取checkpoint 的停止规则首次触发的深度，或强制末轮。
 Oracle 使用真实标签，仅作为理想选层参照。相邻深度分析统计所有分子从 k 到 k+1 的绝对误差严格增加比例，
 持平不计入变差，分母包括所有分子。
 

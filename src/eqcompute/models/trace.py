@@ -25,10 +25,8 @@ class AdaptiveInfo:
     halt_depth: Tensor
     executed_depth: Tensor
     valid_depth_mask: Tensor
-    # Full distributions are unavailable after real early exit or during random-depth training.
-    halting_probabilities: Tensor | None = None
-    stop_probabilities: Tensor | None = None
-    expected_depth: Tensor | None = None
+    stop_scores: Tensor | None = None  # [B, K-1] for full and diagnostic execution.
+    stop_probabilities: Tensor | None = None  # [B, K], including forced final mass.
 
 
 @dataclass

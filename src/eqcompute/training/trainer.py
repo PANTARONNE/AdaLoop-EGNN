@@ -6,9 +6,11 @@ from pathlib import Path
 
 import torch
 
+from eqcompute.evaluation.thresholdSweep import calibrate_best, threshold_grid
 from eqcompute.training.checkpoint import (
     capture_rng,
     load_checkpoint,
+    require_current_controller,
     restore_rng,
     save_checkpoint,
 )
@@ -39,15 +41,32 @@ class Trainer:
         self.config, self.metadata = config, metadata
         self.scheduler = build_scheduler(config["trainer"].get("scheduler"), optimizer)
         self.generator = generator
-        self.start_epoch, self.best_value = 0, float("inf")
+        self.maximize_accuracy = config["task"].get("phase") == "halting"
+        self.best_metric = "argmax_accuracy" if self.maximize_accuracy else "mae"
+        if self.maximize_accuracy:
+            self.threshold_grid = threshold_grid(config["trainer"].get("halting_threshold_grid"))
+        self.start_epoch = 0
+        self.best_value = -math.inf if self.maximize_accuracy else math.inf
 
     def restore(self, path):
         path = Path(path)
         if path.name != "last.pt":
             raise ValueError("Resume from last.pt; best.pt is for evaluation")
         checkpoint = load_checkpoint(path)
+        require_current_controller(checkpoint["config"])
+        if self.maximize_accuracy and (
+            checkpoint["task"].get("halting_loss") != "path_nll"
+            or checkpoint.get("best_metric") != self.best_metric
+        ):
+            raise ValueError("Resume requires a path_nll checkpoint selected by argmax_accuracy")
         for key in ("model", "task", "dataset", "optimizer", "loader", "seed"):
             saved, current = checkpoint["config"][key], self.config[key]
+            if key == "model" and current["execution"]["name"] == "adaptive":
+                # Archived adaptive runs saved a threshold for per-epoch reporting.
+                saved = {**saved, "execution": dict(saved["execution"])}
+                current = {**current, "execution": dict(current["execution"])}
+                saved["execution"].pop("threshold", None)
+                current["execution"].pop("threshold", None)
             if saved != current:
                 raise ValueError(f"Resume configuration mismatch: {key}")
         if (
@@ -81,7 +100,7 @@ class Trainer:
 
     def _epoch(self, loader, training):
         self.model.train(training)
-        metric = self.metric_factory()
+        metric = None if self.maximize_accuracy else self.metric_factory()
         total_loss, count = 0.0, 0
         statistics, statistic_counts = {}, {}
         with torch.set_grad_enabled(training):
@@ -92,27 +111,34 @@ class Trainer:
                 result = self.task.run(self.model, batch, "train" if training else "validation")
                 if not torch.isfinite(result.loss):
                     raise FloatingPointError("Non-finite loss")
-                if training:
+                if training and not result.skip_backward:
                     result.loss.backward()
                     clip = self.config["trainer"]["gradient_clip"]
                     if clip is not None:
                         torch.nn.utils.clip_grad_norm_(
                             self.model.parameters(), clip, error_if_nonfinite=True
                         )
+                if training:
+                    # With all gradients None, Adam skips parameters and optimizer state.
                     self.optimizer.step()
                 total_loss += result.loss.item() * result.num_graphs
                 count += result.num_graphs
-                metric.update(result.prediction, result.target)
+                if metric is not None:
+                    metric.update(result.prediction, result.target)
                 for key, value in result.statistics.items():
                     statistics.setdefault(key, 0.0)
                     statistic_counts.setdefault(key, 0)
                     if value is not None:
                         if not math.isfinite(value):
                             raise FloatingPointError(f"Non-finite task statistic: {key}")
-                        statistics[key] += value * result.num_graphs
+                        contribution = value * result.num_graphs
+                        # Recover integer hit counts before pooling uneven batches.
+                        if key == "argmax_accuracy":
+                            contribution = round(contribution)
+                        statistics[key] += contribution
                         statistic_counts[key] += result.num_graphs
         return {
-            "loss": total_loss / count, **metric.compute(),
+            "loss": total_loss / count, **(metric.compute() if metric is not None else {}),
             **{key: value / statistic_counts[key] if statistic_counts[key] else None
                for key, value in statistics.items()},
         }
@@ -132,9 +158,12 @@ class Trainer:
                 self.task.checkpoint_eligible(epoch)
                 if hasattr(self.task, "checkpoint_eligible") else True
             )
-            improved = eligible and validation["mae"] < self.best_value
+            value = validation[self.best_metric]
+            improved = eligible and (
+                value > self.best_value if self.maximize_accuracy else value < self.best_value
+            )
             if improved:
-                self.best_value = validation["mae"]
+                self.best_value = value
             # Exactly once per completed epoch, after optimization and validation.
             # Save the advanced state so resumed training uses the next epoch's LR.
             if self.scheduler is not None:
@@ -142,6 +171,7 @@ class Trainer:
             payload = {
                 "format_version": 1,
                 "epoch": epoch,
+                "best_metric": self.best_metric,
                 "best_value": self.best_value,
                 "model": self.model.state_dict(),
                 "optimizer": self.optimizer.state_dict(),
@@ -168,10 +198,22 @@ class Trainer:
                     if not exists:
                         writer.writeheader()
                     writer.writerow(row)
-            log.info(
-                "epoch=%d train_loss=%.6f validation_mae=%.6f %s",
-                epoch + 1,
-                train["loss"],
-                validation["mae"],
-                self.task.unit,
-            )
+            if self.maximize_accuracy:
+                log.info(
+                    "epoch=%d train_loss=%.6f validation_argmax_accuracy=%.6f "
+                    "validation_argmax_mae=%.6f %s",
+                    epoch + 1, train["loss"], validation["argmax_accuracy"],
+                    validation["argmax_mae"], self.task.unit,
+                )
+            else:
+                log.info(
+                    "epoch=%d train_loss=%.6f validation_mae=%.6f %s",
+                    epoch + 1, train["loss"], validation["mae"], self.task.unit,
+                )
+        if self.maximize_accuracy:
+            rng = capture_rng(self.generator)
+            try:
+                calibrate_best(self.output_dir, self.model, self.task, validation_loader,
+                               self.device, self.threshold_grid)
+            finally:
+                restore_rng(rng, self.generator)

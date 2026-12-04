@@ -100,7 +100,7 @@ python scripts/evalDepth.py --sweep-dir outputs/_depth_sweeps/<batch> --device c
 增加 tied 模型深度不增加参数量，仍增加执行成本。untied 参数则随层数增长。
 固定模型 best.pt 按 validation 最终深度 MAE 选择；中间读出未受直接监督。
 M0 诊断配置使用 all_steps，可用于单个 checkpoint 的逐深度 Oracle 分析。
-自适应的 hard/diagnostic 导出、两阶段训练与恢复和概率损失见 AdaLoop 说明。
+自适应的 hard/diagnostic 导出、两阶段训练与恢复和路径间隔损失见 AdaLoop 说明。
 
 **验收**
 

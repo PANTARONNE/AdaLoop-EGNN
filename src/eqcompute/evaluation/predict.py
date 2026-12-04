@@ -7,17 +7,27 @@ from eqcompute.evaluation.adaptiveWriter import write_adaptive_predictions
 from eqcompute.evaluation.predictionWriter import file_hash, write_predictions
 from eqcompute.factories import DATASETS, MODELS, TASKS, construct
 from eqcompute.tasks.targetTransform import TargetTransform
-from eqcompute.training.checkpoint import load_checkpoint
+from eqcompute.training.checkpoint import evaluation_execution, load_checkpoint
 
 
 def load_evaluation(
-    checkpoint_path, split="test", device="auto", batch_size=None
+    checkpoint_path, split="test", device="auto", batch_size=None, *, require_halting_best=False
 ):
     if split not in ("train", "validation", "test"):
         raise ValueError("Unknown split")
     checkpoint_path = Path(checkpoint_path).resolve()
     checkpoint = load_checkpoint(checkpoint_path)
+    if require_halting_best:
+        if checkpoint_path.name != "best.pt" or checkpoint["task"].get("phase") != "halting":
+            raise ValueError("Test evaluation requires a halting best.pt")
+        if checkpoint.get("best_metric") == "argmax_accuracy" and not checkpoint.get("calibration"):
+            raise ValueError("The argmax best.pt has not completed validation calibration")
     config = OmegaConf.create(checkpoint["config"])
+    config.model.execution = evaluation_execution(checkpoint)
+    if config.model.execution.get("inference_rule") == "cdf" and (
+        "execution.controller.network.0.weight" not in checkpoint["model"]
+    ):
+        raise ValueError("Legacy CDF checkpoint lacks the original controller weights")
     bundle = construct(DATASETS, config.dataset.name, config.dataset, config.task.target)
     if bundle.manifest["split_id"] != checkpoint["metadata"]["split_id"]:
         raise ValueError("Dataset identities/order or split changed since training")

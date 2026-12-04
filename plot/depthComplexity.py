@@ -29,6 +29,16 @@ METADATA = (
 )
 
 
+def valid_policy(metadata):
+    threshold = float(metadata["threshold"])
+    rule = metadata["inference_rule"]
+    return (
+        (rule == "first_nonnegative" and threshold == 0)
+        or (rule == "stop_probability" and 0 <= threshold <= 1)
+        or (rule == "cdf" and 0 < threshold < 1)
+    )
+
+
 def read_table(path):
     required = {*METADATA, *COMPLEXITIES, *(item[0] for item in SERIES), "sample_id"}
     with Path(path).open(newline="", encoding="utf-8") as handle:
@@ -49,13 +59,13 @@ def read_table(path):
     maximum = int(metadata["max_depth"])
     if maximum < 1 or metadata["split"] not in ("validation", "test"):
         raise ValueError("Invalid split or maximum depth")
-    if metadata["execution_mode"] != "diagnostic" or metadata["inference_rule"] != "cdf":
+    if metadata["execution_mode"] != "diagnostic" or not valid_policy(metadata):
         raise ValueError("Expected adaptive diagnostic analysis")
     for key in ("target_scale", "threshold"):
         value = float(metadata[key])
         if not np.isfinite(value) or value < 0:
             raise ValueError(f"Invalid {key}")
-    if float(metadata["target_scale"]) <= 0 or not 0 < float(metadata["threshold"]) <= 1:
+    if float(metadata["target_scale"]) <= 0:
         raise ValueError("Invalid target scale or threshold")
     columns = {
         key: np.array([float(row[key]) for row in rows])

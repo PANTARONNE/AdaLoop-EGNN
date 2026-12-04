@@ -10,7 +10,8 @@ from pathlib import Path
 from eqcompute.evaluation.adaptiveWriter import DIAGNOSTIC_FIELDS
 from eqcompute.evaluation.predict import predict_checkpoint
 from eqcompute.evaluation.predictionWriter import file_hash
-from eqcompute.training.checkpoint import load_checkpoint
+from eqcompute.models.halting import stop_policy
+from eqcompute.training.checkpoint import evaluation_execution, load_checkpoint
 
 
 def _csv_rows(path, required):
@@ -38,9 +39,36 @@ def _checked(path, function):
         raise ValueError(f"{path}: {error}; regenerate with --overwrite") from error
 
 
+def _validate_stop(row, rule, threshold, depth, halt, maximum):
+    if rule == "cdf" and "stop_score" not in row:
+        for key in ("p", "q", "survival", "expected_depth"):
+            _finite(row[key])
+        return
+    if rule != "first_nonnegative":
+        probability = _finite(row["stop_probability"])
+        if not 0 <= probability <= 1:
+            raise ValueError("Invalid stop probability")
+    if depth == maximum:
+        if row["stop_score"] != "":
+            raise ValueError("Forced final stop must have an empty score")
+        return
+    score = _finite(row["stop_score"])
+    if rule == "cdf":
+        return  # A CDF decision depends on the previous depths.
+    stop = score >= 0 if rule == "first_nonnegative" else probability > threshold
+    if (depth < halt and stop) or (depth == halt and not stop):
+        raise ValueError("Stopping decision disagrees with halt_depth")
+
+
 def _predictions(path, expected, samples, maximum, scale):
     trajectories = {}
-    for row in _csv_rows(path, DIAGNOSTIC_FIELDS):
+    rule = expected["inference_rule"]
+    fields = set(DIAGNOSTIC_FIELDS)
+    if rule == "first_nonnegative":
+        fields.remove("stop_probability")  # Historical score-only CSVs.
+    if rule == "cdf":
+        fields -= {"stop_probability", "stop_score"}  # Archived CDF files contain p and q.
+    for row in _csv_rows(path, fields):
         for key, value in expected.items():
             matches = (
                 _finite(row[key]) == value if isinstance(value, float)
@@ -55,8 +83,7 @@ def _predictions(path, expected, samples, maximum, scale):
         if row["valid_depth"] != "True" or int(row["executed_depth"]) != maximum:
             raise ValueError("Expected complete diagnostic execution")
         target, prediction = _finite(row["y_true"]), _finite(row["y_pred"])
-        for key in ("q", "p", "survival", "expected_depth"):
-            _finite(row[key])
+        _validate_stop(row, rule, expected["threshold"], depth, halt, maximum)
         record = trajectories.setdefault(sample, {"target": target, "halt": halt, "errors": {}})
         if record["target"] != target or record["halt"] != halt:
             raise ValueError("Inconsistent label or halt_depth within a molecule")
@@ -140,7 +167,7 @@ def prepare_run(run_dir, split="validation", batch_size=None, *, minimum_depth=1
         raise FileNotFoundError(f"Missing {checkpoint_path}; no fallback to last.pt")
     checkpoint = load_checkpoint(checkpoint_path)
     config, task, metadata = checkpoint["config"], checkpoint["task"], checkpoint["metadata"]
-    execution = config["model"]["execution"]
+    execution = evaluation_execution(checkpoint)
     if execution.get("name") != "adaptive":
         raise ValueError("Diagnostic analysis requires an adaptive checkpoint")
     maximum = execution["depth"]
@@ -149,11 +176,6 @@ def prepare_run(run_dir, split="validation", batch_size=None, *, minimum_depth=1
     scale = _finite(task["transform"]["scale"])
     if scale <= 0:
         raise ValueError("Invalid target scale")
-    threshold = _finite(execution["threshold"])
-    if not 0 < threshold <= 1:
-        raise ValueError("Invalid adaptive policy settings")
-    if execution.get("inference_rule", "cdf") != "cdf":
-        raise ValueError("Only the CDF inference rule is supported")
     manifest = json.loads((run_dir / "split_ids.json").read_text(encoding="utf-8"))
     ids = manifest["sample_ids"][split]
     samples = set(ids)
@@ -170,7 +192,7 @@ def prepare_run(run_dir, split="validation", batch_size=None, *, minimum_depth=1
         "run_id": metadata["run_id"], "seed": config["seed"],
         "weight_tying": config["model"]["weight_tying"],
         "execution_mode": "diagnostic",
-        "inference_rule": "cdf", "threshold": threshold,
+        **stop_policy(execution),
     }
     return DiagnosticRun(
         run_dir, checkpoint_path, config, metadata, provenance, policy, samples, maximum, scale,

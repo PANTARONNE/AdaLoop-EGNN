@@ -1,4 +1,5 @@
 import csv
+import logging
 import math
 
 import pytest
@@ -7,11 +8,14 @@ from omegaconf import OmegaConf
 
 from eqcompute.application import make_loader, train
 from eqcompute.data.QM9 import DatasetBundle
+from eqcompute.evaluation.haltingMetrics import evaluate_halting
+from eqcompute.evaluation.predict import load_evaluation
+from eqcompute.evaluation.thresholdSweep import replay_thresholds, threshold_grid
 from eqcompute.factories import DATASETS
 from eqcompute.metrics.regression import RegressionMetrics
 from eqcompute.models.iterative import build_egnn
-from eqcompute.models.trace import ModelOutput
-from eqcompute.tasks.adaptiveRegression import AdaptiveRegressionTask, adaptive_loss
+from eqcompute.models.trace import AdaptiveInfo, ModelOutput
+from eqcompute.tasks.adaptiveRegression import AdaptiveRegressionTask
 from eqcompute.tasks.targetTransform import TargetTransform
 from eqcompute.training.checkpoint import load_checkpoint, seed_everything
 from eqcompute.training.initialization import initialize_halting
@@ -41,18 +45,20 @@ def assemble(config, samples, directory):
 
 @pytest.mark.parametrize("phase", ["predictor", "halting"])
 @pytest.mark.parametrize("pause_after", [1, 2])
-@pytest.mark.parametrize("beta", [0.0, 0.01])
-def test_resume_each_phase(adaptive_config, samples, tmp_path, phase, pause_after, beta):
+def test_resume_each_phase(adaptive_config, samples, tmp_path, phase, pause_after):
     adaptive_config.task.phase = phase
-    adaptive_config.task.entropy_beta = beta
     adaptive_config.loader.batch_size = 3
     full, training, validation = assemble(adaptive_config, samples, tmp_path / "full")
     full.fit(training, validation, 3)
     part, training, validation = assemble(adaptive_config, samples, tmp_path / "part")
     part.fit(training, validation, pause_after)
     assert (tmp_path / "part/checkpoints/best.pt").exists()
+    last = tmp_path / "part/checkpoints/last.pt"
+    archived = load_checkpoint(last)
+    archived["config"]["model"]["execution"]["threshold"] = 0.3
+    torch.save(archived, last)
     resumed, training, validation = assemble(adaptive_config, samples, tmp_path / "resumed")
-    resumed.restore(tmp_path / "part/checkpoints/last.pt")
+    resumed.restore(last)
     resumed.fit(training, validation, 3)
     for key, value in full.model.state_dict().items():
         torch.testing.assert_close(value, resumed.model.state_dict()[key], rtol=0, atol=0)
@@ -62,18 +68,37 @@ def test_resume_each_phase(adaptive_config, samples, tmp_path, phase, pause_afte
     assert saved["task"]["phase"] == phase
     with (tmp_path / "full/metrics.csv").open() as handle:
         rows = list(csv.DictReader(handle))
-    assert full.best_value == min(float(row["validation_mae"]) for row in rows)
-    for stage in ("train", "validation"):
+    if phase == "halting":
+        accuracy = [float(row["validation_argmax_accuracy"]) for row in rows]
+        assert full.best_value == max(accuracy)
+        metrics = ("loss", "argmax_accuracy", "argmax_mae", "oracle_mae")
+        assert set(rows[0]) == {
+            "epoch", "learning_rate", "train_executed_depth",
+            *(f"{stage}_{metric}" for stage in ("train", "validation") for metric in metrics),
+        }
+        assert "threshold" not in saved["config"]["model"]["execution"]
         for row in rows:
-            assert float(row[f"{stage}_loss"]) == pytest.approx(
-                float(row[f"{stage}_prediction_loss"]) + float(row[f"{stage}_entropy_loss"]),
-            )
-            if phase == "predictor":
-                assert float(row[f"{stage}_entropy_loss"]) == 0
-            else:
-                assert float(row[f"{stage}_entropy_loss"]) == pytest.approx(
-                    -beta * float(row[f"{stage}_halting_entropy"]), abs=1e-8,
-                )
+            for stage in ("train", "validation"):
+                assert 0 <= float(row[f"{stage}_argmax_accuracy"]) <= 1
+                assert float(row[f"{stage}_argmax_mae"]) >= float(row[f"{stage}_oracle_mae"])
+        full_best = load_checkpoint(full.output_dir / "checkpoints/best.pt")
+        resumed_best = load_checkpoint(resumed.output_dir / "checkpoints/best.pt")
+        assert full_best["calibration"] == resumed_best["calibration"]
+        assert full_best["epoch"] == resumed_best["epoch"]
+        table = "validation_threshold_sweep.csv"
+        assert (full.output_dir / table).read_bytes() == (resumed.output_dir / table).read_bytes()
+        with (full.output_dir / table).open() as handle:
+            scan = list(csv.DictReader(handle))
+        assert len(scan) == 12
+        thresholds = [float(r["threshold"]) for r in scan]
+        assert thresholds == list(adaptive_config.trainer.halting_threshold_grid)
+        selected, = [r for r in scan if r["selected"] == "True"]
+        assert float(selected["threshold"]) == full_best["calibration"]["threshold"]
+        assert load_checkpoint(full.output_dir / "checkpoints/best.pt")["epoch"] == accuracy.index(
+            max(accuracy)
+        )
+    else:
+        assert full.best_value == min(float(row["validation_mae"]) for row in rows)
     if phase == "predictor":
         assert "validation_mean_depth_mae" in rows[0]
         assert "validation_final_depth_mae" in rows[0]
@@ -133,7 +158,6 @@ def test_predictor_batch_shares_one_depth_and_validation_skips_controller(
     with torch.no_grad():
         result = task.run(model, batch, "validation")
     assert result.statistics["executed_depth"] == 4
-    assert result.statistics["entropy_loss"] == 0
 
 
 def test_oracle_metrics_denormalization_ties_and_uneven_batches(
@@ -162,21 +186,24 @@ def test_oracle_metrics_denormalization_ties_and_uneven_batches(
     assert metrics["loss"] == pytest.approx(errors.abs().mean().item() / 2.)
 
 
-@pytest.mark.parametrize("beta", [0., 0.01])
-def test_halting_loss_and_cdf_metric(adaptive_config, batch, beta):
+def test_halting_nll_and_argmax_metric(adaptive_config, batch):
     adaptive_config.task.phase = "halting"
-    adaptive_config.task.entropy_beta = beta
     model = build_egnn(adaptive_config.model, "mu")
     task = AdaptiveRegressionTask(adaptive_config.task, 0, "D", TargetTransform(2.5, 2.))
     task.configure_model(model)
     result = task.run(model, batch, "train")
     output = task.predict(model, batch, execution_mode="full")
-    p = output.adaptive.stop_probabilities
-    expected = adaptive_loss(torch.stack(list(output.predictions_by_depth.values()), 1),
-                             task.transform.encode(task.targets(batch)), p)
-    expected = expected + beta * (p * p.clamp_min(1e-12).log()).sum(1).mean()
+    values = torch.stack(list(output.predictions_by_depth.values()), 1)
+    errors = (task.transform.decode(values) - task.targets(batch)[:, None, :]).abs().squeeze(-1)
+    oracle = errors.argmin(1, keepdim=True)
+    expected = -output.adaptive.stop_probabilities.gather(1, oracle).log().mean()
+    argmax = output.adaptive.stop_probabilities.argmax(1, keepdim=True)
+    accuracy = (argmax == oracle).double().mean().item()
+    assert result.statistics["argmax_accuracy"] == accuracy
+    assert result.statistics["argmax_mae"] == pytest.approx(errors.gather(1, argmax).mean().item())
     torch.testing.assert_close(result.loss, expected)
-    torch.testing.assert_close(result.prediction, task.transform.decode(output.prediction))
+    selected = values.gather(1, argmax[:, :, None]).squeeze(1)
+    torch.testing.assert_close(result.prediction, task.transform.decode(selected))
     parameters = tuple(model.execution.controller.parameters())
     actual = torch.autograd.grad(result.loss, parameters)
     reference = torch.autograd.grad(expected, parameters)
@@ -185,36 +212,106 @@ def test_halting_loss_and_cdf_metric(adaptive_config, batch, beta):
     model.eval()
     with torch.no_grad():
         validation = task.run(model, batch, "validation")
-        hard = task.predict(model, batch, execution_mode="hard")
-    torch.testing.assert_close(validation.prediction, task.transform.decode(hard.prediction),
-                               rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(validation.prediction, task.transform.decode(selected))
 
 
-def test_entropy_updates_controller_toward_uniform_with_equal_errors(adaptive_config, batch):
+def test_argmax_selects_weights_before_threshold_sweep(
+    adaptive_config, samples, tmp_path, monkeypatch, caplog,
+):
     adaptive_config.task.phase = "halting"
-    adaptive_config.model.execution.depth = 2
-    model = build_egnn(adaptive_config.model, "mu")
-    task = AdaptiveRegressionTask(adaptive_config.task, 0, "D", TargetTransform())
-    task.configure_model(model)
-    gate = model.execution.controller.network[-1]
-    batch.target.zero_()
-    with torch.no_grad():
-        for parameter in model.head.parameters():
-            parameter.zero_()
-        gate.weight.zero_()
-        gate.bias.fill_(math.log(4))
-    optimizer = torch.optim.SGD(model.execution.controller.parameters(), lr=1.0)
-    before = task.run(model, batch, "train")
-    assert before.statistics["prediction_loss"] == 0
-    assert before.loss.item() < 0
-    before.loss.backward()
-    torch.testing.assert_close(gate.bias.grad,
-                               torch.full_like(gate.bias, 0.01 * 0.8 * 0.2 * math.log(4)),
-                               rtol=1e-4, atol=1e-7)
-    optimizer.step()
-    assert task.run(model, batch, "train").statistics["halting_entropy"] > (
-        before.statistics["halting_entropy"]
+    adaptive_config.model.execution.depth = 3
+    adaptive_config.trainer.scheduler = None
+    adaptive_config.trainer.halting_threshold_grid = [0.5, 0.4, 0.3, 0.4]
+    adaptive_config.loader.batch_size = 3
+    trainer, training, validation = assemble(adaptive_config, samples, tmp_path / "run")
+    observed = []
+    original_epoch = trainer._epoch
+    trainer.optimizer.param_groups[0]["lr"] = 0.
+    caplog.set_level(logging.INFO, logger="eqcompute.training.trainer")
+
+    def epoch(loader, training):
+        if training:
+            with torch.no_grad():
+                trainer.model.execution.controller.score_head[-1].bias.fill_(
+                    1 if not observed else 2
+                )
+        return original_epoch(loader, training)
+
+    def predict(model, batch, *, execution_mode):
+        assert execution_mode == "argmax"
+        bias = model.execution.controller.score_head[-1].bias
+        version = int(bias.item())
+        observed.append((model.training, version))
+        target = trainer.task.targets(batch)
+        # Layer 2 is the oracle. The fixed threshold prefers epoch 2.
+        values = trainer.task.transform.encode(target + target.new_tensor([2., 0., 1.]))
+        mass = [.31, .53, .16] if version == 1 else [.20, .31, .49]
+        probabilities = target.new_tensor(mass).expand(len(target), -1)
+        logits = torch.stack((probabilities[:, 0], probabilities[:, 1] / (1 - probabilities[:, 0])),
+                             dim=1).logit() + bias * 0
+        depths = probabilities.argmax(dim=1)
+        info = AdaptiveInfo("argmax", depths + 1, torch.full_like(depths, 3),
+                            torch.ones_like(values, dtype=torch.bool), logits, probabilities)
+        return ModelOutput(values.gather(1, depths[:, None]),
+                           {k + 1: values[:, k:k + 1] for k in range(3)}, adaptive=info)
+
+    monkeypatch.setattr(trainer, "_epoch", epoch)
+    monkeypatch.setattr(trainer.task, "predict", predict)
+    trainer.fit(training, validation, 2)
+    assert observed == (
+        [(True, 1)] * 2 + [(False, 1)] * 2
+        + [(True, 2)] * 2 + [(False, 2)] * 2 + [(False, 1)] * 2
     )
+    best = load_checkpoint(trainer.output_dir / "checkpoints/best.pt")
+    assert best["epoch"] == 0 and best["best_value"] == 1.
+    assert best["calibration"]["threshold"] == 0.4 and best["calibration"]["hits"] == len(samples)
+    with (trainer.output_dir / "metrics.csv").open() as handle:
+        rows = list(csv.DictReader(handle))
+    for stage in ("train", "validation"):
+        assert [float(r[f"{stage}_argmax_accuracy"]) for r in rows] == [1., 0.]
+        assert [float(r[f"{stage}_argmax_mae"]) for r in rows] == [0., 1.]
+    messages = [record.getMessage() for record in caplog.records if "epoch=" in record.message]
+    assert len(messages) == 2
+    assert "validation_argmax_accuracy=1.000000 validation_argmax_mae=0.000000" in messages[0]
+    assert "validation_argmax_accuracy=0.000000 validation_argmax_mae=1.000000" in messages[1]
+    assert all("validation_mae=" not in message for message in messages)
+    with (trainer.output_dir / "validation_threshold_sweep.csv").open() as handle:
+        scan = list(csv.DictReader(handle))
+    assert [float(r["threshold"]) for r in scan] == [0.3, 0.4, 0.5]
+    assert [int(r["hits"]) for r in scan] == [0, len(samples), len(samples)]
+
+
+def test_threshold_replay_boundaries():
+    thresholds = torch.tensor([0., 0.25, 0.50, 1.], dtype=torch.double)
+    probabilities = torch.tensor([[0.25, 0.5, 0.25], [0.5, 0.5, 0.]])
+    assert replay_thresholds(probabilities, thresholds).tolist() == [[0, 0], [1, 0], [2, 2], [2, 2]]
+    assert probabilities.argmax(1).tolist() == [1, 0]
+    assert replay_thresholds(torch.ones(2, 1), thresholds).tolist() == [[0, 0]] * 4
+
+
+@pytest.mark.parametrize("values", [None, [], [float("nan")], [float("inf")], [-.1], [1.1],
+                                    [True], ["0.5"]])
+def test_invalid_threshold_grid(values):
+    with pytest.raises(ValueError, match="halting_threshold_grid"):
+        threshold_grid(values)
+
+
+def test_single_depth_halting_skips_updates(adaptive_config, samples, tmp_path):
+    adaptive_config.task.phase = "halting"
+    adaptive_config.model.execution.depth = 1
+    trainer, training, validation = assemble(adaptive_config, samples, tmp_path / "single")
+    before = {k: v.clone() for k, v in trainer.model.state_dict().items()}
+    trainer.fit(training, validation, 1)
+    assert not trainer.optimizer.state
+    for k, v in trainer.model.state_dict().items():
+        assert torch.equal(v, before[k])
+    with (trainer.output_dir / "metrics.csv").open() as f:
+        row = next(csv.DictReader(f))
+    assert float(row["train_executed_depth"]) == 1.
+    for stage in ("train", "validation"):
+        assert float(row[f"{stage}_loss"]) == 0.
+        assert float(row[f"{stage}_argmax_accuracy"]) == 1.
+        assert row[f"{stage}_argmax_mae"] == row[f"{stage}_oracle_mae"]
 
 
 @pytest.mark.parametrize("value", ["joint", "warmup", "", None])
@@ -224,21 +321,46 @@ def test_invalid_phase(adaptive_config, value):
         AdaptiveRegressionTask(adaptive_config.task, 0, "D", TargetTransform())
 
 
-@pytest.mark.parametrize("value", [-0.01, float("nan"), float("inf"), -float("inf"),
-                                  True, False, "0.01", None])
-def test_invalid_entropy_beta(adaptive_config, value):
-    adaptive_config.task.entropy_beta = value
-    with pytest.raises(ValueError, match="entropy_beta"):
-        AdaptiveRegressionTask(adaptive_config.task, 0, "D", TargetTransform())
-
-
-@pytest.mark.parametrize("key,value", [("phase", "halting"), ("entropy_beta", 0.1)])
-def test_task_state_rejects_changes(adaptive_config, key, value):
+def test_task_state_rejects_phase_change(adaptive_config):
     task = AdaptiveRegressionTask(adaptive_config.task, 0, "D", TargetTransform())
     state = task.state_dict()
-    state[key] = value
-    with pytest.raises(ValueError, match=key):
+    state["phase"] = "halting"
+    with pytest.raises(ValueError, match="phase"):
         task.load_state_dict(state)
+
+
+def test_legacy_halting_checkpoint_reports_incompatibility(adaptive_config, samples, tmp_path):
+    adaptive_config.task.phase = "halting"
+    trainer, training, validation = assemble(adaptive_config, samples, tmp_path / "legacy")
+    trainer.fit(training, validation, 1)
+    path = trainer.output_dir / "checkpoints/last.pt"
+    checkpoint = load_checkpoint(path)
+    checkpoint["config"]["model"]["execution"].update(inference_rule="cdf", threshold=0.5)
+    torch.save(checkpoint, path)
+    with pytest.raises(ValueError, match="Legacy CDF"):
+        trainer.restore(path)
+    with pytest.raises(ValueError, match="Legacy CDF"):
+        load_evaluation(path)
+
+
+@pytest.mark.parametrize("change", ["best_metric", "loss", "rule"])
+def test_halting_resume_rejects_incompatible_policy_or_loss(adaptive_config, samples, tmp_path,
+                                                           change):
+    adaptive_config.task.phase = "halting"
+    trainer, training, validation = assemble(adaptive_config, samples, tmp_path / "run")
+    trainer.fit(training, validation, 1)
+    path = trainer.output_dir / "checkpoints/last.pt"
+    checkpoint = load_checkpoint(path)
+    execution = checkpoint["config"]["model"]["execution"]
+    if change == "best_metric":
+        checkpoint["best_metric"] = "halt_accuracy"
+    elif change == "rule":
+        del execution["inference_rule"]
+    else:
+        del checkpoint["task"]["halting_loss"]
+    torch.save(checkpoint, path)
+    with pytest.raises(ValueError, match="path_nll|configuration mismatch"):
+        trainer.restore(path)
 
 
 def test_cross_stage_initialization(adaptive_config, samples, tmp_path):
@@ -252,6 +374,8 @@ def test_cross_stage_initialization(adaptive_config, samples, tmp_path):
     path = tmp_path / "source/checkpoints/best.pt"
     # Deliberately different controller proves that its source weights are ignored.
     saved = load_checkpoint(path)
+    saved["config"]["model"]["execution"].update(inference_rule="cdf", threshold=0.5)
+    saved["config"]["model"]["halting"] = {"use_delta": True, "hidden_dim": 64}
     for key in saved["model"]:
         if key.startswith("execution.controller."):
             saved["model"][key].fill_(42.)
@@ -265,7 +389,7 @@ def test_cross_stage_initialization(adaptive_config, samples, tmp_path):
         assert torch.equal(value, destination.model.execution.controller.state_dict()[key])
     assert destination.task.transform.state_dict() == saved["task"]["transform"]
     assert destination.optimizer.state_dict()["state"] == {}
-    assert destination.start_epoch == 0 and destination.best_value == float("inf")
+    assert destination.start_epoch == 0 and destination.best_value == -math.inf
     assert provenance["init_from"] == str(path.resolve())
     assert len(provenance["init_from_sha256"]) == 64
 
@@ -304,12 +428,32 @@ def test_two_stage_application_and_resume(adaptive_config, samples, tmp_path, mo
         train(config)
     config.init_from = str(source / "checkpoints/best.pt")
     destination = train(config)
+    path, report = evaluate_halting(destination / "checkpoints/best.pt", "cpu", batch_size=1)
+    calibration = load_checkpoint(destination / "checkpoints/best.pt")["calibration"]
+    assert path.is_file() and report["sample_count"] == len(bundle.test)
+    assert report["threshold"] == calibration["threshold"]
+    assert report["mae_regret"] == pytest.approx(report["mae"] - report["oracle_mae"])
+    with pytest.raises(ValueError, match="halting best.pt"):
+        evaluate_halting(destination / "checkpoints/last.pt", "cpu")
     saved = load_checkpoint(destination / "checkpoints/last.pt")
     original = load_checkpoint(config.init_from)
     for key, value in original["model"].items():
         if not key.startswith("execution.controller."):
             assert torch.equal(value, saved["model"][key])
     assert saved["metadata"]["init_from"] == config.init_from
+    # Archived halting checkpoints evaluate with the threshold saved at training time.
+    historical = dict(load_checkpoint(destination / "checkpoints/best.pt"))
+    del historical["calibration"]
+    historic_path = tmp_path / "archive/checkpoints/best.pt"
+    historic_path.parent.mkdir(parents=True)
+    torch.save(historical, historic_path)
+    with pytest.raises(ValueError, match="validation calibration"):
+        evaluate_halting(historic_path, "cpu")
+    historical["best_metric"] = "halt_accuracy"
+    historical["config"]["model"]["execution"]["threshold"] = 0.3
+    torch.save(historical, historic_path)
+    _, archived_report = evaluate_halting(historic_path, "cpu")
+    assert archived_report["threshold"] == 0.3
     config.resume = str(destination / "checkpoints/last.pt")
     with pytest.raises(ValueError, match="mutually exclusive"):
         train(config)

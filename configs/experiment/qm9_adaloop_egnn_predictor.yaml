@@ -7,17 +7,15 @@ model:
   execution:
     name: adaptive
     depth: 24
-    inference_rule: cdf
-    threshold: 0.5
+    inference_rule: stop_probability
   halting:
     hidden_dim: 64
-    use_delta: true
 task:
   name: adaptive_regression
   supervision: adaptive
   normalization: mad
   phase: predictor
-  entropy_beta: 0.01
 trainer:
   epochs: 1000
+  halting_threshold_grid: [0.01, 0.03, 0.05, 0.07, 0.08, 0.09, 0.10, 0.12, 0.15, 0.20, 0.30, 0.50]
 experiment_name: qm9_${task.target}_adaloop_${task.phase}_k${model.execution.depth}_s${seed}
