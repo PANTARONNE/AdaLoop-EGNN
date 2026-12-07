@@ -1,4 +1,4 @@
-"""Shared, permutation-invariant score from signed node feature increments."""
+"""Node-level halting inputs and permutation-invariant graph scores."""
 
 import torch
 from torch import nn
@@ -6,21 +6,62 @@ from torch import nn
 from eqcompute.models.geometry import aggregate
 
 
+def signed_delta(current, previous, initial=None):
+    return current - previous
+
+
+def delta_current_previous(current, previous, initial=None):
+    return torch.cat((signed_delta(current, previous), current, previous), dim=-1)
+
+
+def delta_initial(current, previous, initial):
+    return torch.cat((signed_delta(current, previous), initial), dim=-1)
+
+
+def current_previous(current, previous, initial=None):
+    return torch.cat((current, previous), dim=-1)
+
+
+HALTING_INPUTS = {
+    "delta": (1, signed_delta),
+    "delta_current_previous": (3, delta_current_previous),
+    "delta_initial": (2, delta_initial),
+    "current_previous": (2, current_previous),
+}
+
+
 class HaltingController(nn.Module):
-    def __init__(self, hidden_dim, controller_dim=64):
+    def __init__(self, hidden_dim, controller_dim=64, *, pooling="sum"):
         super().__init__()
         if type(controller_dim) is not int or controller_dim < 1:
             raise ValueError("controller hidden_dim must be a positive integer")
+        if pooling not in ("sum", "sum_max_var"):
+            raise ValueError(f"Unknown halting pooling {pooling!r}. Choose sum or sum_max_var")
+        self.pooling = pooling
+        pooled_dim = controller_dim if pooling == "sum" else 3 * controller_dim
         self.node_encoder = nn.Sequential(
             nn.Linear(hidden_dim, controller_dim), nn.SiLU(),
             nn.Linear(controller_dim, controller_dim),
         )
         self.score_head = nn.Sequential(
-            nn.Linear(controller_dim, controller_dim), nn.SiLU(), nn.Linear(controller_dim, 1)
+            nn.Linear(pooled_dim, controller_dim), nn.SiLU(), nn.Linear(controller_dim, 1)
         )
 
     def forward(self, delta, batch_index, num_graphs):
-        pooled = aggregate(self.node_encoder(delta), batch_index, num_graphs, "sum")
+        encoded = self.node_encoder(delta)
+        if self.pooling == "sum":
+            pooled = aggregate(encoded, batch_index, num_graphs, "sum")
+        else:
+            total = aggregate(encoded, batch_index, num_graphs, "sum")
+            mean = aggregate(encoded, batch_index, num_graphs, "mean")
+            maximum = encoded.new_full((num_graphs, encoded.shape[-1]), -torch.inf)
+            maximum = maximum.scatter_reduce(
+                0, batch_index[:, None].expand_as(encoded), encoded, reduce="amax",
+            )
+            variance = aggregate(
+                (encoded - mean[batch_index]).square(), batch_index, num_graphs, "mean",
+            )
+            pooled = torch.cat((total, maximum, variance), dim=-1)
         return self.score_head(pooled).squeeze(-1)
 
 

@@ -59,6 +59,9 @@ class AdaptiveRegressionTask(RegressionTask):
         argmax_index = info.halt_depth - 1
         statistics = {
             "argmax_accuracy": (argmax_index == oracle_index).double().mean().item(),
+            "argmax_within_one_accuracy": (
+                (argmax_index - oracle_index).abs() <= 1
+            ).double().mean().item(),
             "argmax_mae": errors.gather(1, argmax_index[:, None]).mean().item(),
             "oracle_mae": oracle.mean().item(),
         }

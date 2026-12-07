@@ -5,13 +5,14 @@ from torch import nn
 
 from eqcompute.models.activeGraphs import select_graphs
 from eqcompute.models.execution import FixedDepthExecution
-from eqcompute.models.halting import HaltingController, LegacyCDFController
+from eqcompute.models.halting import HALTING_INPUTS, HaltingController, LegacyCDFController
 from eqcompute.models.trace import AdaptiveInfo, ModelOutput, snapshot
 
 
 class AdaptiveExecution(nn.Module):
     def __init__(self, depth, hidden_dim, controller_dim=64, *,
-                 inference_rule="stop_probability", threshold=0.5, use_delta=True):
+                 inference_rule="stop_probability", threshold=0.5, use_delta=True,
+                 input_mode="delta", pooling="sum"):
         super().__init__()
         FixedDepthExecution(depth)  # Reuse the fixed-policy depth contract.
         self.depth = depth
@@ -20,12 +21,20 @@ class AdaptiveExecution(nn.Module):
         if inference_rule == "cdf":
             self.controller = LegacyCDFController(hidden_dim, controller_dim, use_delta)
         else:
-            self.controller = HaltingController(hidden_dim, controller_dim)
+            if input_mode not in HALTING_INPUTS:
+                raise ValueError(
+                    f"Unknown halting input {input_mode!r}. Choose from {list(HALTING_INPUTS)}"
+                )
+            blocks, self.build_input = HALTING_INPUTS[input_mode]
+            self.controller = HaltingController(
+                blocks * hidden_dim, controller_dim, pooling=pooling,
+            )
 
-    def _score(self, current, previous, graph):
+    def _score(self, current, previous, initial, graph):
         if self.inference_rule == "cdf":
             return self.controller(current, previous, graph)
-        return self.controller(current - previous, graph.batch_index, graph.num_graphs)
+        features = self.build_input(current, previous, initial)
+        return self.controller(features, graph.batch_index, graph.num_graphs)
 
     @staticmethod
     def _probability_step(score, reach):
@@ -73,6 +82,7 @@ class AdaptiveExecution(nn.Module):
                 raise ValueError("Full traces require execution_mode='diagnostic'")
             return self._hard(initializer, operators, readout, head, graph, context)
         state = initializer.initialize(graph)
+        initial = state.node_features
         predictions, records, scores = {}, {}, []
         probabilities = []
         reach = state.node_features.new_ones(graph.num_graphs)
@@ -83,7 +93,7 @@ class AdaptiveExecution(nn.Module):
             representation = readout(state, graph)
             predictions[depth] = head(representation, context)
             if depth < self.depth:
-                score = self._score(state.node_features, previous, graph)
+                score = self._score(state.node_features, previous, initial, graph)
                 scores.append(score)
                 probability, reach = self._probability_step(score, reach)
                 probabilities.append(probability)
@@ -118,6 +128,7 @@ class AdaptiveExecution(nn.Module):
 
     def _hard(self, initializer, operators, readout, head, graph, context):
         state = initializer.initialize(graph)
+        initial = state.node_features
         count, device = graph.num_graphs, graph.positions.device
         active_ids = torch.arange(count, device=device)
         result = state.node_features.new_empty(count, 1)
@@ -130,7 +141,7 @@ class AdaptiveExecution(nn.Module):
             if depth == self.depth:
                 stop = torch.ones_like(active_ids, dtype=torch.bool)
             else:
-                score = self._score(state.node_features, previous, graph)
+                score = self._score(state.node_features, previous, initial, graph)
                 probability, reach = self._probability_step(score, reach)
                 stop = self._should_stop(score, probability, reach)
             result[active_ids[stop]] = prediction[stop]
@@ -139,7 +150,9 @@ class AdaptiveExecution(nn.Module):
             if not keep.any():
                 break
             if stop.any():
+                node_keep = keep[graph.batch_index]
                 state, graph = select_graphs(state, graph, keep)
+                initial = initial[node_keep]
                 active_ids = active_ids[keep]
                 reach = reach[keep]
         valid = torch.arange(1, self.depth + 1, device=device)[None] <= depths[:, None]

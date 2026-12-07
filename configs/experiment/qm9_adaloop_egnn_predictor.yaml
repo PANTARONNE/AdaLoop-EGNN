@@ -9,6 +9,8 @@ model:
     depth: 24
     inference_rule: stop_probability
   halting:
+    input: delta
+    pooling: sum
     hidden_dim: 64
 task:
   name: adaptive_regression

@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from eqcompute.models.adaptiveExecution import AdaptiveExecution
-from eqcompute.models.halting import HaltingController, stop_policy
+from eqcompute.models.halting import HaltingController, delta_initial, stop_policy
 from eqcompute.tasks.adaptiveRegression import path_nll
 
 
@@ -56,10 +56,19 @@ def test_oracle_path_nll_and_gradients():
     assert torch.isfinite(loss) and torch.isfinite(extreme.grad).all()
 
 
-def test_controller_uses_signed_increment_and_is_permutation_invariant(batch):
+def test_delta_initial_input_order():
+    current = torch.tensor([[1., 2.], [3., 5.]])
+    previous = torch.tensor([[0.5, 4.], [1., 2.]])
+    initial = torch.tensor([[-2., 7.], [8., -1.]])
+    expected = torch.tensor([[0.5, -2., -2., 7.], [2., 3., 8., -1.]])
+    torch.testing.assert_close(delta_initial(current, previous, initial), expected)
+
+
+@pytest.mark.parametrize("pooling", ["sum", "sum_max_var"])
+def test_controller_uses_signed_increment_and_is_permutation_invariant(batch, pooling):
     h0, h1 = torch.randn(13, 8), torch.randn(13, 8, requires_grad=True)
     offset = torch.randn_like(h0)
-    controller = HaltingController(8, 5)
+    controller = HaltingController(8, 5, pooling=pooling)
     index, count = batch.graph.batch_index, batch.graph.num_graphs
     score = controller(h1 - h0, index, count)
     torch.testing.assert_close(score, controller((h1 + offset) - (h0 + offset), index, count))
@@ -69,3 +78,29 @@ def test_controller_uses_signed_increment_and_is_permutation_invariant(batch):
     assert torch.isfinite(score).all()
     score.sum().backward()
     assert torch.isfinite(h1.grad).all() and h1.grad.abs().sum() > 0
+
+
+def test_sum_max_var_pools_encoded_nodes():
+    controller = HaltingController(2, 2, pooling="sum_max_var").double()
+    controller.node_encoder = torch.nn.Linear(2, 2, bias=False).double()
+    with torch.no_grad():
+        controller.node_encoder.weight.copy_(2 * torch.eye(2))
+    controller.score_head = torch.nn.Identity()
+    features = torch.tensor([
+        [-1., -3.], [-3., -1.], [-2., -4.], [-1., -2.], [-2., -3.], [-3., -4.],
+    ], dtype=torch.double, requires_grad=True)
+    index = torch.tensor([0, 0, 1, 2, 2, 2])
+    pooled = controller(features, index, 3)
+    expected = features.new_tensor([
+        [-8., -8., -2., -2., 4., 4.],
+        [-4., -8., -4., -8., 0., 0.],
+        [-12., -18., -2., -4., 8 / 3, 8 / 3],
+    ])
+    torch.testing.assert_close(pooled, expected)
+    for graph_index in range(3):
+        nodes = features[index == graph_index]
+        single = controller(nodes, torch.zeros(len(nodes), dtype=torch.long), 1)
+        torch.testing.assert_close(single[0], pooled[graph_index])
+    pooled.sum().backward()
+    assert torch.isfinite(features.grad).all()
+    assert torch.isfinite(controller.node_encoder.weight.grad).all()

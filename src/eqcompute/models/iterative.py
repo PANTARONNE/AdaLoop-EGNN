@@ -52,6 +52,8 @@ def build_egnn(config, property_name):
             raise ValueError("Adaptive EGNN requires weight_tying=true")
         execution = AdaptiveExecution(
             config.execution.depth, config.hidden_dim, config.halting.hidden_dim,
+            input_mode=config.halting.get("input", "delta"),
+            pooling=config.halting.get("pooling", "sum"),
             use_delta=config.halting.get("use_delta", True), **stop_policy(config.execution),
         )
     else:

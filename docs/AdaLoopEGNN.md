@@ -26,14 +26,41 @@ PyG 标签直接读取，不额外扣除原子参考值；zpve 为 eV，U0 是�
 
 ## 停止器与在线推理
 
-令 $h_v^{(0)}$ 为初始化器给原子 $v$ 的表示，第 $t$ 轮只向停止器传入
-$\Delta h_v^{(t)}=h_v^{(t)}-h_v^{(t-1)}$。图索引用于按分子聚合。对每个分子计算
+令 $h_v^{(0)}$ 为初始化器给原子 $v$ 的表示，$\Delta h_v^{(t)}=h_v^{(t)}-h_v^{(t-1)}$。
+`model.halting.input` 决定每个原子的输入 $x_v^{(t)}$。默认 `delta` 使用差分，
+`delta_current_previous` 沿特征维拼接 $[\Delta h_v^{(t)}, h_v^{(t)}, h_v^{(t-1)}]$。
+`delta_initial` 沿特征维拼接 $[\Delta h_v^{(t)}, h_v^{(0)}]$，其中 $h_v^{(0)}$ 是初始化器的原始表示。
+`current_previous` 沿特征维拼接 $[h_v^{(t)}, h_v^{(t-1)}]$，输入维度为 $2H$。
+`model.halting.pooling` 独立选择节点网络输出的聚合方式。默认 `sum` 对每个分子计算
 
 $$
-s_t=\rho\!\left(\sum_v\phi(\Delta h_v^{(t)})\right).
+s_t=\rho\!\left(\sum_v\phi(x_v^{(t)})\right).
 $$
 
-节点网络 $\phi$ 为 `H → C → C`，图网络 $\rho$ 为 `C → C → 1`，隐藏层均使用 SiLU，
+设置 `pooling=sum_max_var` 时，令 $z_v=\phi(x_v^{(t)})$，按分子逐通道计算
+
+$$
+g_t=\left[\sum_v z_v,\; \max_v z_v,\; \frac{1}{N}\sum_v(z_v-\bar z)^2\right],
+\qquad s_t=\rho(g_t).
+$$
+
+其中 $\bar z=\frac{1}{N}\sum_v z_v$。方差的分母为分子节点数 $N$，单原子分子的方差为零。统计量取自节点 MLP 的输出。
+
+| `input` | `pooling` | 节点网络 $\phi$ | 图网络 $\rho$ |
+|---|---|---|---|
+| `delta` | `sum` | `H → C → C` | `C → C → 1` |
+| `delta_current_previous` | `sum` | `3H → C → C` | `C → C → 1` |
+| `delta_initial` | `sum` | `2H → C → C` | `C → C → 1` |
+| `current_previous` | `sum` | `2H → C → C` | `C → C → 1` |
+| `delta` | `sum_max_var` | `H → C → C` | `3C → C → 1` |
+| `delta_current_previous` | `sum_max_var` | `3H → C → C` | `3C → C → 1` |
+| `delta_initial` | `sum_max_var` | `2H → C → C` | `3C → C → 1` |
+| `current_previous` | `sum_max_var` | `2H → C → C` | `3C → C → 1` |
+
+旧 checkpoint 缺少 `pooling` 字段时使用 `sum`。切换聚合方式时通过 `init_from`
+复用预测器开启新停止器训练；恢复训练 `resume` 要求聚合配置与 checkpoint 一致。
+
+隐藏层均使用 SiLU，
 末层为带偏置的线性层。`model.halting.hidden_dim` 指定宽度 $C$，默认 64。
 参数跨深度共享，输出对原子排列不变。初始到达概率为 1。每层的停止概率为到达概率乘以 sigmoid(score)，
 继续到下一层的概率为到达概率乘以 (1 − sigmoid(score))。末层接收剩余概率。

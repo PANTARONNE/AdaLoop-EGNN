@@ -67,6 +67,8 @@ class Trainer:
                 current = {**current, "execution": dict(current["execution"])}
                 saved["execution"].pop("threshold", None)
                 current["execution"].pop("threshold", None)
+                for config in (saved, current):
+                    config["halting"] = {"input": "delta", "pooling": "sum", **config["halting"]}
             if saved != current:
                 raise ValueError(f"Resume configuration mismatch: {key}")
         if (
@@ -133,7 +135,7 @@ class Trainer:
                             raise FloatingPointError(f"Non-finite task statistic: {key}")
                         contribution = value * result.num_graphs
                         # Recover integer hit counts before pooling uneven batches.
-                        if key == "argmax_accuracy":
+                        if key in ("argmax_accuracy", "argmax_within_one_accuracy"):
                             contribution = round(contribution)
                         statistics[key] += contribution
                         statistic_counts[key] += result.num_graphs
@@ -201,9 +203,11 @@ class Trainer:
             if self.maximize_accuracy:
                 log.info(
                     "epoch=%d train_loss=%.6f validation_argmax_accuracy=%.6f "
-                    "validation_argmax_mae=%.6f %s",
+                    "validation_argmax_mae=%.6f %s train_argmax_within_one_accuracy=%.6f "
+                    "validation_argmax_within_one_accuracy=%.6f",
                     epoch + 1, train["loss"], validation["argmax_accuracy"],
-                    validation["argmax_mae"], self.task.unit,
+                    validation["argmax_mae"], self.task.unit, train["argmax_within_one_accuracy"],
+                    validation["argmax_within_one_accuracy"],
                 )
             else:
                 log.info(

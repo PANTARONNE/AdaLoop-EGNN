@@ -45,8 +45,10 @@ def assemble(config, samples, directory):
 
 @pytest.mark.parametrize("phase", ["predictor", "halting"])
 @pytest.mark.parametrize("pause_after", [1, 2])
-def test_resume_each_phase(adaptive_config, samples, tmp_path, phase, pause_after):
+@pytest.mark.parametrize("pooling", ["sum", "sum_max_var"])
+def test_resume_each_phase(adaptive_config, samples, tmp_path, phase, pause_after, pooling):
     adaptive_config.task.phase = phase
+    adaptive_config.model.halting.pooling = pooling
     adaptive_config.loader.batch_size = 3
     full, training, validation = assemble(adaptive_config, samples, tmp_path / "full")
     full.fit(training, validation, 3)
@@ -56,6 +58,9 @@ def test_resume_each_phase(adaptive_config, samples, tmp_path, phase, pause_afte
     last = tmp_path / "part/checkpoints/last.pt"
     archived = load_checkpoint(last)
     archived["config"]["model"]["execution"]["threshold"] = 0.3
+    archived["config"]["model"]["halting"].pop("input")
+    if pooling == "sum":
+        archived["config"]["model"]["halting"].pop("pooling")
     torch.save(archived, last)
     resumed, training, validation = assemble(adaptive_config, samples, tmp_path / "resumed")
     resumed.restore(last)
@@ -71,7 +76,9 @@ def test_resume_each_phase(adaptive_config, samples, tmp_path, phase, pause_afte
     if phase == "halting":
         accuracy = [float(row["validation_argmax_accuracy"]) for row in rows]
         assert full.best_value == max(accuracy)
-        metrics = ("loss", "argmax_accuracy", "argmax_mae", "oracle_mae")
+        metrics = (
+            "loss", "argmax_accuracy", "argmax_within_one_accuracy", "argmax_mae", "oracle_mae",
+        )
         assert set(rows[0]) == {
             "epoch", "learning_rate", "train_executed_depth",
             *(f"{stage}_{metric}" for stage in ("train", "validation") for metric in metrics),
@@ -105,8 +112,10 @@ def test_resume_each_phase(adaptive_config, samples, tmp_path, phase, pause_afte
 
 
 @pytest.mark.parametrize("phase", ["predictor", "halting"])
-def test_only_selected_parameters_update(adaptive_config, batch, phase):
+@pytest.mark.parametrize("pooling", ["sum", "sum_max_var"])
+def test_only_selected_parameters_update(adaptive_config, batch, phase, pooling):
     adaptive_config.task.phase = phase
+    adaptive_config.model.halting.pooling = pooling
     model = build_egnn(adaptive_config.model, "mu")
     task = AdaptiveRegressionTask(adaptive_config.task, 0, "D", TargetTransform())
     task.configure_model(model)
@@ -200,6 +209,9 @@ def test_halting_nll_and_argmax_metric(adaptive_config, batch):
     argmax = output.adaptive.stop_probabilities.argmax(1, keepdim=True)
     accuracy = (argmax == oracle).double().mean().item()
     assert result.statistics["argmax_accuracy"] == accuracy
+    assert result.statistics["argmax_within_one_accuracy"] == (
+        (argmax - oracle).abs() <= 1
+    ).double().mean().item()
     assert result.statistics["argmax_mae"] == pytest.approx(errors.gather(1, argmax).mean().item())
     torch.testing.assert_close(result.loss, expected)
     selected = values.gather(1, argmax[:, :, None]).squeeze(1)
@@ -269,6 +281,7 @@ def test_argmax_selects_weights_before_threshold_sweep(
         rows = list(csv.DictReader(handle))
     for stage in ("train", "validation"):
         assert [float(r[f"{stage}_argmax_accuracy"]) for r in rows] == [1., 0.]
+        assert [float(r[f"{stage}_argmax_within_one_accuracy"]) for r in rows] == [1., 1.]
         assert [float(r[f"{stage}_argmax_mae"]) for r in rows] == [0., 1.]
     messages = [record.getMessage() for record in caplog.records if "epoch=" in record.message]
     assert len(messages) == 2
@@ -413,7 +426,8 @@ def test_initialization_rejects_mismatches(adaptive_config, samples, tmp_path, s
                            destination.metadata)
 
 
-def test_two_stage_application_and_resume(adaptive_config, samples, tmp_path, monkeypatch):
+@pytest.mark.parametrize("pooling", ["sum", "sum_max_var"])
+def test_two_stage_application_and_resume(adaptive_config, samples, tmp_path, monkeypatch, pooling):
     config = adaptive_config
     config.output_root = str(tmp_path)
     # A fixed scheduler horizon permits resuming from epoch 1 to epoch 2.
@@ -424,6 +438,8 @@ def test_two_stage_application_and_resume(adaptive_config, samples, tmp_path, mo
     monkeypatch.setitem(DATASETS, "qm9", lambda *args: bundle)
     source = train(config)
     config.task.phase = "halting"
+    config.model.halting.input = "delta_current_previous"
+    config.model.halting.pooling = pooling
     with pytest.raises(ValueError, match="requires init_from or resume"):
         train(config)
     config.init_from = str(source / "checkpoints/best.pt")
@@ -463,6 +479,10 @@ def test_two_stage_application_and_resume(adaptive_config, samples, tmp_path, mo
     saved_resume = load_checkpoint(resumed / "checkpoints/last.pt")
     assert saved_resume["epoch"] == 1
     assert saved_resume["metadata"]["init_from"] == saved["metadata"]["init_from"]
+    config.model.halting.pooling = "sum" if pooling == "sum_max_var" else "sum_max_var"
+    with pytest.raises(ValueError, match="configuration mismatch: model"):
+        train(config)
+    config.model.halting.pooling = pooling
     config.task.phase = "predictor"
     with pytest.raises(ValueError, match="configuration mismatch: task"):
         train(config)

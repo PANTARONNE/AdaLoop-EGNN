@@ -7,6 +7,7 @@ from torch import nn
 from eqcompute.contracts import PropertyContext
 from eqcompute.data.collate import collate_molecules
 from eqcompute.models.activeGraphs import select_graphs
+from eqcompute.models.halting import delta_initial
 from eqcompute.models.iterative import build_egnn
 from eqcompute.models.trace import TraceSpec
 
@@ -74,6 +75,41 @@ def test_argmax_uses_full_probability_mass_without_threshold(adaptive_config, ba
     torch.testing.assert_close(argmax.prediction, expected)
 
 
+@pytest.mark.parametrize("input_mode", ["delta_current_previous", "current_previous"])
+def test_concat_halting_input_order(adaptive_config, batch, input_mode):
+    adaptive_config.model.halting.input = input_mode
+    model = build_egnn(adaptive_config.model, "mu")
+    initial = model.initialize(batch.graph)
+    previous = initial.node_features
+    current = model.step(initial, batch.graph).node_features
+    parts = (current, previous)
+    if input_mode == "delta_current_previous":
+        parts = (current - previous, *parts)
+    features = torch.cat(parts, dim=-1)
+    expected = model.execution.controller(features, batch.graph.batch_index, batch.graph.num_graphs)
+    output = model(batch.graph, PropertyContext("mu"), execution_mode="argmax")
+    torch.testing.assert_close(output.adaptive.stop_scores[:, 0], expected)
+
+
+def test_delta_initial_uses_initializer_representation(adaptive_config, batch):
+    adaptive_config.model.halting.input = "delta_initial"
+    model = build_egnn(adaptive_config.model, "mu")
+    initial = model.initialize(batch.graph)
+    previous = initial.node_features
+    current = model.step(initial, batch.graph).node_features
+    features = delta_initial(current, previous, initial.node_features)
+    expected = model.execution.controller(features, batch.graph.batch_index, batch.graph.num_graphs)
+    changed_initial = initial.node_features + 3
+    changed = model.execution.controller(
+        delta_initial(current, previous, changed_initial),
+        batch.graph.batch_index,
+        batch.graph.num_graphs,
+    )
+    output = model(batch.graph, PropertyContext("mu"), execution_mode="argmax")
+    torch.testing.assert_close(output.adaptive.stop_scores[:, 0], expected)
+    assert not torch.allclose(expected, changed)
+
+
 def test_controller_registered_shared_gradients_and_depth_capacity(adaptive_config, batch):
     model = build_egnn(adaptive_config.model, "mu")
     names = dict(model.named_parameters())
@@ -89,7 +125,9 @@ def test_controller_registered_shared_gradients_and_depth_capacity(adaptive_conf
     assert sum(p.numel() for p in build_egnn(adaptive_config.model, "mu").parameters()) == size
 
 
-def test_adaptive_symmetries_and_batch_isolation(adaptive_config, batch, samples):
+@pytest.mark.parametrize("pooling", ["sum", "sum_max_var"])
+def test_adaptive_symmetries_and_batch_isolation(adaptive_config, batch, samples, pooling):
+    adaptive_config.model.halting.pooling = pooling
     model = build_egnn(adaptive_config.model, "mu").double().eval()
     graph = replace(batch.graph, positions=batch.graph.positions.double())
     rotation, _ = torch.linalg.qr(torch.randn(3, 3, dtype=torch.double))
@@ -155,6 +193,8 @@ def test_modes_do_not_mutate_policy_and_single_step(adaptive_config, batch):
 
 @pytest.mark.parametrize("field,value", [
     ("weight_tying", False), ("execution.depth", 0), ("halting.hidden_dim", 0),
+    ("halting.input", "unknown"),
+    ("halting.pooling", "unknown"),
 ])
 def test_invalid_adaptive_config(adaptive_config, field, value):
     from omegaconf import OmegaConf
@@ -162,3 +202,38 @@ def test_invalid_adaptive_config(adaptive_config, field, value):
     OmegaConf.update(adaptive_config.model, field, value)
     with pytest.raises(ValueError):
         build_egnn(adaptive_config.model, "mu")
+
+
+@pytest.mark.parametrize("input_mode", [
+    "delta", "delta_current_previous", "delta_initial", "current_previous",
+])
+@pytest.mark.parametrize("pooling", ["sum", "sum_max_var"])
+def test_pooling_modes_compact_execution(adaptive_config, batch, input_mode, pooling):
+    torch.manual_seed(42)
+    adaptive_config.model.halting.input = input_mode
+    adaptive_config.model.halting.pooling = pooling
+    model = build_egnn(adaptive_config.model, "mu").double().eval()
+    controller = model.execution.controller
+    node_width = adaptive_config.model.hidden_dim * {
+        "delta": 1, "delta_initial": 2, "delta_current_previous": 3, "current_previous": 2,
+    }[input_mode]
+    graph_width = adaptive_config.model.halting.hidden_dim * (1 if pooling == "sum" else 3)
+    assert controller.node_encoder[0].in_features == node_width
+    assert controller.score_head[0].in_features == graph_width
+    graph = replace(batch.graph, positions=batch.graph.positions.double())
+    context = PropertyContext("mu")
+    with torch.inference_mode():
+        trajectory = model(graph, context, execution_mode="argmax")
+        first_mass = trajectory.adaptive.stop_probabilities[:, 0].sort().values
+        model.execution.threshold = float((first_mass[1] + first_mass[2]) / 2)
+        full = model(graph, context, execution_mode="full")
+        assert (full.adaptive.halt_depth == 1).sum() == 2
+        observed_sizes = []
+        hook = controller.register_forward_pre_hook(
+            lambda module, args: observed_sizes.append(args[2])
+        )
+        hard = model(graph, context, execution_mode="hard")
+        hook.remove()
+    assert observed_sizes[:2] == [4, 2]
+    torch.testing.assert_close(hard.prediction, full.prediction)
+    assert torch.equal(hard.adaptive.halt_depth, full.adaptive.halt_depth)
