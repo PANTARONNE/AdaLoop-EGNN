@@ -107,3 +107,21 @@ def test_default_is_egnn_baseline():
     assert default.optimizer.learning_rate == 0.001
     assert set(MODELS) == {"egnn"}
     assert set(DATASETS) == {"qm9"}
+
+
+@pytest.mark.parametrize("pooling", ["sum", "sum_max_var"])
+def test_gru_halting_config_overrides(pooling):
+    from pathlib import Path
+
+    from eqcompute.models.halting import GRUHaltingController
+
+    with initialize_config_dir(
+        config_dir=str(Path(__file__).resolve().parents[1] / "configs"), version_base="1.3",
+    ):
+        config = compose(config_name="config", overrides=[
+            "experiment=qm9_adaloop_egnn_halting", "model.halting.input=gru",
+            f"model.halting.pooling={pooling}",
+        ])
+    model = build_egnn(config.model, config.task.target)
+    assert isinstance(model.execution.controller, GRUHaltingController)
+    assert model.execution.controller.pooling == pooling

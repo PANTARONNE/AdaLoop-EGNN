@@ -4,7 +4,12 @@ import pytest
 import torch
 
 from eqcompute.models.adaptiveExecution import AdaptiveExecution
-from eqcompute.models.halting import HaltingController, delta_initial, stop_policy
+from eqcompute.models.halting import (
+    GRUHaltingController,
+    HaltingController,
+    delta_initial,
+    stop_policy,
+)
 from eqcompute.tasks.adaptiveRegression import path_nll
 
 
@@ -104,3 +109,60 @@ def test_sum_max_var_pools_encoded_nodes():
     pooled.sum().backward()
     assert torch.isfinite(features.grad).all()
     assert torch.isfinite(controller.node_encoder.weight.grad).all()
+
+
+@pytest.mark.parametrize("pooling", ["sum", "sum_max_var"])
+def test_gru_history_matches_sequence_and_backpropagates(pooling):
+    controller = GRUHaltingController(3, 5, pooling=pooling).double()
+    sequence = torch.nn.GRU(3, 5).double()
+    sequence.load_state_dict({f"{key}_l0": value
+                              for key, value in controller.gru.state_dict().items()})
+    history = torch.randn(4, 6, 3, dtype=torch.double, requires_grad=True)
+    index = torch.tensor([0, 0, 1, 1, 1, 2])
+    expected, _ = sequence(history)
+    state = None
+    scores = []
+    for depth, features in enumerate(history):
+        state = controller.update_state(features, state)
+        torch.testing.assert_close(state, expected[depth])
+        scores.append(controller(state, index, 3))
+    scores[-1].sum().backward()
+    assert torch.isfinite(history.grad).all()
+    assert (history.grad.abs().sum(dim=(1, 2)) > 0).all()
+    for parameter in controller.parameters():
+        assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
+        assert parameter.grad.abs().sum() > 0
+
+    def score_history(values):
+        state, scores = None, []
+        for features in values:
+            state = controller.update_state(features, state)
+            scores.append(controller(state, index, 3))
+        return torch.stack(scores)
+
+    with torch.no_grad():
+        changed = history.clone()
+        changed[0] += 2
+        assert not torch.allclose(score_history(changed)[-1], scores[-1])
+        changed = history.clone()
+        changed[-1] += 2
+        torch.testing.assert_close(score_history(changed)[:-1], torch.stack(scores)[:-1])
+
+
+@pytest.mark.parametrize("pooling", ["sum", "sum_max_var"])
+def test_gru_pools_hidden_state_directly(pooling):
+    controller = GRUHaltingController(3, 2, pooling=pooling).double()
+    controller.score_head = torch.nn.Identity()
+    state = torch.tensor([[-1., -3.], [-3., -1.], [-2., -4.]], dtype=torch.double)
+    index = torch.tensor([0, 0, 1])
+    expected = torch.tensor([[-4., -4.], [-2., -4.]], dtype=torch.double)
+    if pooling == "sum_max_var":
+        expected = torch.cat((expected, state.new_tensor([[-1., -1.], [-2., -4.]]),
+                              state.new_tensor([[1., 1.], [0., 0.]])), dim=1)
+    torch.testing.assert_close(controller(state, index, 2), expected)
+
+
+@pytest.mark.parametrize("options", [{"controller_dim": 0}, {"pooling": "unknown"}])
+def test_gru_rejects_invalid_settings(options):
+    with pytest.raises(ValueError):
+        GRUHaltingController(3, **options)

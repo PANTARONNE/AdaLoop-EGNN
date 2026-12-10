@@ -110,7 +110,11 @@ def test_delta_initial_uses_initializer_representation(adaptive_config, batch):
     assert not torch.allclose(expected, changed)
 
 
-def test_controller_registered_shared_gradients_and_depth_capacity(adaptive_config, batch):
+@pytest.mark.parametrize("input_mode", ["delta", "gru"])
+def test_controller_registered_shared_gradients_and_depth_capacity(
+    adaptive_config, batch, input_mode,
+):
+    adaptive_config.model.halting.input = input_mode
     model = build_egnn(adaptive_config.model, "mu")
     names = dict(model.named_parameters())
     assert any(name.startswith("execution.controller.") for name in names)
@@ -126,7 +130,11 @@ def test_controller_registered_shared_gradients_and_depth_capacity(adaptive_conf
 
 
 @pytest.mark.parametrize("pooling", ["sum", "sum_max_var"])
-def test_adaptive_symmetries_and_batch_isolation(adaptive_config, batch, samples, pooling):
+@pytest.mark.parametrize("input_mode", ["delta", "gru"])
+def test_adaptive_symmetries_and_batch_isolation(
+    adaptive_config, batch, samples, pooling, input_mode,
+):
+    adaptive_config.model.halting.input = input_mode
     adaptive_config.model.halting.pooling = pooling
     model = build_egnn(adaptive_config.model, "mu").double().eval()
     graph = replace(batch.graph, positions=batch.graph.positions.double())
@@ -150,12 +158,18 @@ def test_adaptive_symmetries_and_batch_isolation(adaptive_config, batch, samples
         )
         changed = model(permuted, PropertyContext("mu"), execution_mode="diagnostic")
         torch.testing.assert_close(original.prediction, changed.prediction)
+        torch.testing.assert_close(original.adaptive.stop_scores, changed.adaptive.stop_scores)
         assert torch.equal(original.adaptive.halt_depth, changed.adaptive.halt_depth)
         for index, sample in enumerate(samples):
             single = collate_molecules([sample]).graph
             single = replace(single, positions=single.positions.double())
             output = model(single, PropertyContext("mu"))
             torch.testing.assert_close(output.prediction[0], original.prediction[index])
+            trajectory = model(single, PropertyContext("mu"), execution_mode="diagnostic")
+            torch.testing.assert_close(trajectory.adaptive.stop_scores[0],
+                                       original.adaptive.stop_scores[index])
+        repeated = model(graph, PropertyContext("mu"), execution_mode="diagnostic")
+        torch.testing.assert_close(repeated.adaptive.stop_scores, original.adaptive.stop_scores)
 
 
 def test_compaction_remaps_supplied_edges_and_preserves_state(adaptive_config, batch):
@@ -176,7 +190,9 @@ def test_compaction_remaps_supplied_edges_and_preserves_state(adaptive_config, b
     )
 
 
-def test_modes_do_not_mutate_policy_and_single_step(adaptive_config, batch):
+@pytest.mark.parametrize("input_mode", ["delta", "gru"])
+def test_modes_do_not_mutate_policy_and_single_step(adaptive_config, batch, input_mode):
+    adaptive_config.model.halting.input = input_mode
     adaptive_config.model.execution.depth = 1
     model = build_egnn(adaptive_config.model, "mu").eval()
     with torch.inference_mode():
@@ -205,7 +221,7 @@ def test_invalid_adaptive_config(adaptive_config, field, value):
 
 
 @pytest.mark.parametrize("input_mode", [
-    "delta", "delta_current_previous", "delta_initial", "current_previous",
+    "delta", "delta_current_previous", "delta_initial", "current_previous", "gru",
 ])
 @pytest.mark.parametrize("pooling", ["sum", "sum_max_var"])
 def test_pooling_modes_compact_execution(adaptive_config, batch, input_mode, pooling):
@@ -214,11 +230,16 @@ def test_pooling_modes_compact_execution(adaptive_config, batch, input_mode, poo
     adaptive_config.model.halting.pooling = pooling
     model = build_egnn(adaptive_config.model, "mu").double().eval()
     controller = model.execution.controller
-    node_width = adaptive_config.model.hidden_dim * {
-        "delta": 1, "delta_initial": 2, "delta_current_previous": 3, "current_previous": 2,
-    }[input_mode]
+    if input_mode == "gru":
+        assert controller.gru.input_size == adaptive_config.model.hidden_dim
+        assert controller.gru.hidden_size == adaptive_config.model.halting.hidden_dim
+        assert not hasattr(controller, "node_encoder")
+    else:
+        node_width = adaptive_config.model.hidden_dim * {
+            "delta": 1, "delta_initial": 2, "delta_current_previous": 3, "current_previous": 2,
+        }[input_mode]
+        assert controller.node_encoder[0].in_features == node_width
     graph_width = adaptive_config.model.halting.hidden_dim * (1 if pooling == "sum" else 3)
-    assert controller.node_encoder[0].in_features == node_width
     assert controller.score_head[0].in_features == graph_width
     graph = replace(batch.graph, positions=batch.graph.positions.double())
     context = PropertyContext("mu")
@@ -237,3 +258,91 @@ def test_pooling_modes_compact_execution(adaptive_config, batch, input_mode, poo
     assert observed_sizes[:2] == [4, 2]
     torch.testing.assert_close(hard.prediction, full.prediction)
     assert torch.equal(hard.adaptive.halt_depth, full.adaptive.halt_depth)
+
+
+@pytest.mark.parametrize("pooling", ["sum", "sum_max_var"])
+def test_gru_execution_reads_initial_and_past_features(adaptive_config, batch, pooling):
+    adaptive_config.model.halting.input = "gru"
+    adaptive_config.model.halting.pooling = pooling
+    adaptive_config.model.halting.hidden_dim = 5
+    model = build_egnn(adaptive_config.model, "mu").eval()
+    controller = model.execution.controller
+    sequence = nn.GRU(adaptive_config.model.hidden_dim, 5)
+    sequence.load_state_dict({f"{key}_l0": value
+                              for key, value in controller.gru.state_dict().items()})
+    with torch.no_grad():
+        state = model.initialize(batch.graph)
+        features = [state.node_features]
+        for depth in range(1, model.execution.depth):
+            state = model.step(state, batch.graph, depth=depth)
+            features.append(state.node_features)
+        history, _ = sequence(torch.stack(features))
+        expected = torch.stack([
+            controller(hidden, batch.graph.batch_index, batch.graph.num_graphs)
+            for hidden in history[1:]
+        ], dim=1)
+        for mode in ("full", "argmax", "diagnostic"):
+            output = model(batch.graph, PropertyContext("mu"), execution_mode=mode)
+            torch.testing.assert_close(output.adaptive.stop_scores, expected)
+
+
+@pytest.mark.parametrize("pooling", ["sum", "sum_max_var"])
+@pytest.mark.parametrize("device", [
+    "cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+        not torch.cuda.is_available(), reason="CUDA unavailable"
+    )),
+])
+def test_gru_compaction_preserves_each_atoms_history(adaptive_config, batch, pooling, device):
+    adaptive_config.model.halting.input = "gru"
+    adaptive_config.model.halting.pooling = pooling
+    adaptive_config.model.halting.hidden_dim = 5
+    batch = batch.to(device)
+    model = build_egnn(adaptive_config.model, "mu").to(device).eval()
+    model.execution.threshold = 0.5
+    records = []
+
+    def prescribe_stops(module, args, output):
+        hidden, index, count = args
+        depth = len(records) + 1
+        records.append((hidden.clone(), output.clone()))
+        sizes = torch.bincount(index, minlength=count)
+        stop = (sizes == 3) | ((sizes == 5) & (depth >= 2))
+        # Keep the actual GRU scores observable while forcing distinct exit depths.
+        return torch.where(stop, 10., -10.) + output.tanh()
+
+    hook = model.execution.controller.register_forward_hook(prescribe_stops)
+    with torch.no_grad():
+        full = model(batch.graph, PropertyContext("mu"), execution_mode="full")
+        reference = list(records)
+        records.clear()
+        hard = model(batch.graph, PropertyContext("mu"), execution_mode="hard")
+    hook.remove()
+    assert hard.adaptive.halt_depth.tolist() == [1, 2, 4, 4]
+    torch.testing.assert_close(hard.adaptive.halt_depth, full.adaptive.halt_depth)
+    torch.testing.assert_close(hard.prediction, full.prediction)
+    assert [hidden.shape[0] for hidden, _ in records] == [13, 10, 5]
+    for depth, ((hidden, score), (full_hidden, full_score)) in enumerate(
+        zip(records, reference), 1,
+    ):
+        active = full.adaptive.halt_depth >= depth
+        torch.testing.assert_close(hidden, full_hidden[active[batch.graph.batch_index]])
+        torch.testing.assert_close(score, full_score[active])
+
+
+@pytest.mark.parametrize("mode,depth", [
+    ("random_depth", 4), ("predictor_full", 4), ("full", 1), ("hard", 1),
+])
+def test_gru_is_skipped_when_no_stopping_decision_is_needed(adaptive_config, batch, mode, depth):
+    adaptive_config.model.halting.input = "gru"
+    adaptive_config.model.execution.depth = depth
+    model = build_egnn(adaptive_config.model, "mu")
+    model.train(mode == "random_depth")
+
+    def unexpected_call(*args):
+        pytest.fail("The GRU should not run without a stopping decision")
+
+    hook = model.execution.controller.gru.register_forward_pre_hook(unexpected_call)
+    with torch.no_grad():
+        output = model(batch.graph, PropertyContext("mu"), execution_mode=mode)
+    hook.remove()
+    assert torch.isfinite(output.prediction).all()

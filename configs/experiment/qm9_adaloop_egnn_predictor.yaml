@@ -9,8 +9,12 @@ model:
     depth: 24
     inference_rule: stop_probability
   halting:
+    # Inputs: delta, delta_current_previous, delta_initial, current_previous, gru.
+    # gru reads h_0 through h_t per atom; both pooling modes are supported.
     input: delta
+    # Pooling: sum or sum_max_var, applied directly to the GRU state for input=gru.
     pooling: sum
+    # GRU state width (input=gru) or node MLP width, and graph MLP hidden width.
     hidden_dim: 64
 task:
   name: adaptive_regression

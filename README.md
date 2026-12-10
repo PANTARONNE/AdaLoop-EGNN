@@ -99,19 +99,23 @@ python scripts/train.py experiment=qm9_adaloop_egnn_halting task.target=mu \
 设置 `model.halting.input=delta_current_previous` 可按 `[Δh_t, h_t, h_(t-1)]` 顺序拼接。
 设置 `model.halting.input=delta_initial` 可按 `[Δh_t, h_0]` 顺序拼接，其中 `h_0` 是初始化器的原始表示。
 设置 `model.halting.input=current_previous` 可按 `[h_t, h_(t-1)]` 顺序拼接本轮与上一轮表示。
-四种输入都先经过节点网络，再按 `model.halting.pooling` 聚合并输出分数。
+以上四种输入都先经过节点 MLP，再按 `model.halting.pooling` 聚合并输出分数。
+设置 `model.halting.input=gru` 时，单层单向 GRU 按 `h_0, h_1, …, h_t` 的顺序读取每个原子的特征，
+本轮隐藏状态直接池化，再经过原有图级 MLP，不再经过节点 MLP。
+GRU 隐藏维度复用 `model.halting.hidden_dim`，初始隐藏状态为零，每次模型调用独立初始化。
 例如可使用 `model.halting.input=delta_initial model.halting.pooling=sum` 训练该停止器。
 默认 `sum` 按分子求和；`sum_max_var` 对节点网络输出逐通道计算总和、最大值和总体方差，
-按该顺序拼接。输入方式与聚合方式可以独立组合，例如训练拼接输入和统计聚合的停止器：
+按该顺序拼接。GRU 模式的统计量直接取自隐藏状态。
+输入方式与聚合方式可以独立组合，例如训练 GRU 历史输入和统计聚合的停止器：
 
 ```bash
 python scripts/train.py experiment=qm9_adaloop_egnn_halting task.target=mu \
-  model.halting.input=delta_current_previous model.halting.pooling=sum_max_var \
+  model.halting.input=gru model.halting.pooling=sum_max_var \
   init_from=outputs/PREDICTOR_RUN/checkpoints/best.pt
 ```
 
 也可将 `input` 设为 `delta` 使用差分输入。旧 checkpoint 缺少 `pooling` 时按 `sum` 加载。
-切换聚合方式时通过 `init_from` 开始新停止器训练，`resume` 要求沿用原聚合配置。
+切换输入或聚合方式时通过 `init_from` 开始新停止器训练，`resume` 要求沿用原配置。
 每层的停止概率是到达该层的概率与当前条件停止概率的乘积，末层接收剩余概率。
 
 训练和逐轮验证完整展开到第 K 层，按逐分子最浅最优层的停止路径计算负对数似然。

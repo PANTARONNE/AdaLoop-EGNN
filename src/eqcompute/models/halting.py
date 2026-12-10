@@ -22,23 +22,43 @@ def current_previous(current, previous, initial=None):
     return torch.cat((current, previous), dim=-1)
 
 
-HALTING_INPUTS = {
+HALTING_FEATURES = {
     "delta": (1, signed_delta),
     "delta_current_previous": (3, delta_current_previous),
     "delta_initial": (2, delta_initial),
     "current_previous": (2, current_previous),
 }
+HALTING_INPUTS = (*HALTING_FEATURES, "gru")
+
+
+def _pooled_dim(controller_dim, pooling):
+    if type(controller_dim) is not int or controller_dim < 1:
+        raise ValueError("controller hidden_dim must be a positive integer")
+    if pooling not in ("sum", "sum_max_var"):
+        raise ValueError(f"Unknown halting pooling {pooling!r}. Choose sum or sum_max_var")
+    return controller_dim if pooling == "sum" else 3 * controller_dim
+
+
+def _pool_nodes(encoded, batch_index, num_graphs, pooling):
+    total = aggregate(encoded, batch_index, num_graphs, "sum")
+    if pooling == "sum":
+        return total
+    mean = aggregate(encoded, batch_index, num_graphs, "mean")
+    maximum = encoded.new_full((num_graphs, encoded.shape[-1]), -torch.inf)
+    maximum = maximum.scatter_reduce(
+        0, batch_index[:, None].expand_as(encoded), encoded, reduce="amax",
+    )
+    variance = aggregate(
+        (encoded - mean[batch_index]).square(), batch_index, num_graphs, "mean",
+    )
+    return torch.cat((total, maximum, variance), dim=-1)
 
 
 class HaltingController(nn.Module):
     def __init__(self, hidden_dim, controller_dim=64, *, pooling="sum"):
         super().__init__()
-        if type(controller_dim) is not int or controller_dim < 1:
-            raise ValueError("controller hidden_dim must be a positive integer")
-        if pooling not in ("sum", "sum_max_var"):
-            raise ValueError(f"Unknown halting pooling {pooling!r}. Choose sum or sum_max_var")
+        pooled_dim = _pooled_dim(controller_dim, pooling)
         self.pooling = pooling
-        pooled_dim = controller_dim if pooling == "sum" else 3 * controller_dim
         self.node_encoder = nn.Sequential(
             nn.Linear(hidden_dim, controller_dim), nn.SiLU(),
             nn.Linear(controller_dim, controller_dim),
@@ -49,19 +69,28 @@ class HaltingController(nn.Module):
 
     def forward(self, delta, batch_index, num_graphs):
         encoded = self.node_encoder(delta)
-        if self.pooling == "sum":
-            pooled = aggregate(encoded, batch_index, num_graphs, "sum")
-        else:
-            total = aggregate(encoded, batch_index, num_graphs, "sum")
-            mean = aggregate(encoded, batch_index, num_graphs, "mean")
-            maximum = encoded.new_full((num_graphs, encoded.shape[-1]), -torch.inf)
-            maximum = maximum.scatter_reduce(
-                0, batch_index[:, None].expand_as(encoded), encoded, reduce="amax",
-            )
-            variance = aggregate(
-                (encoded - mean[batch_index]).square(), batch_index, num_graphs, "mean",
-            )
-            pooled = torch.cat((total, maximum, variance), dim=-1)
+        pooled = _pool_nodes(encoded, batch_index, num_graphs, self.pooling)
+        return self.score_head(pooled).squeeze(-1)
+
+
+class GRUHaltingController(nn.Module):
+    """Encode each atom's history; the caller owns and compacts the recurrent state."""
+
+    def __init__(self, hidden_dim, controller_dim=64, *, pooling="sum"):
+        super().__init__()
+        pooled_dim = _pooled_dim(controller_dim, pooling)
+        self.pooling = pooling
+        self.gru = nn.GRUCell(hidden_dim, controller_dim)
+        self.score_head = nn.Sequential(
+            nn.Linear(pooled_dim, controller_dim), nn.SiLU(), nn.Linear(controller_dim, 1)
+        )
+
+    def update_state(self, features, state=None):
+        # GRUCell uses a zero hidden state when state is None.
+        return self.gru(features, state)
+
+    def forward(self, state, batch_index, num_graphs):
+        pooled = _pool_nodes(state, batch_index, num_graphs, self.pooling)
         return self.score_head(pooled).squeeze(-1)
 
 

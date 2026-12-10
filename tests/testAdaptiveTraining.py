@@ -46,8 +46,12 @@ def assemble(config, samples, directory):
 @pytest.mark.parametrize("phase", ["predictor", "halting"])
 @pytest.mark.parametrize("pause_after", [1, 2])
 @pytest.mark.parametrize("pooling", ["sum", "sum_max_var"])
-def test_resume_each_phase(adaptive_config, samples, tmp_path, phase, pause_after, pooling):
+@pytest.mark.parametrize("input_mode", ["delta", "gru"])
+def test_resume_each_phase(
+    adaptive_config, samples, tmp_path, phase, pause_after, pooling, input_mode,
+):
     adaptive_config.task.phase = phase
+    adaptive_config.model.halting.input = input_mode
     adaptive_config.model.halting.pooling = pooling
     adaptive_config.loader.batch_size = 3
     full, training, validation = assemble(adaptive_config, samples, tmp_path / "full")
@@ -58,7 +62,8 @@ def test_resume_each_phase(adaptive_config, samples, tmp_path, phase, pause_afte
     last = tmp_path / "part/checkpoints/last.pt"
     archived = load_checkpoint(last)
     archived["config"]["model"]["execution"]["threshold"] = 0.3
-    archived["config"]["model"]["halting"].pop("input")
+    if input_mode == "delta":
+        archived["config"]["model"]["halting"].pop("input")
     if pooling == "sum":
         archived["config"]["model"]["halting"].pop("pooling")
     torch.save(archived, last)
@@ -113,8 +118,10 @@ def test_resume_each_phase(adaptive_config, samples, tmp_path, phase, pause_afte
 
 @pytest.mark.parametrize("phase", ["predictor", "halting"])
 @pytest.mark.parametrize("pooling", ["sum", "sum_max_var"])
-def test_only_selected_parameters_update(adaptive_config, batch, phase, pooling):
+@pytest.mark.parametrize("input_mode", ["delta", "gru"])
+def test_only_selected_parameters_update(adaptive_config, batch, phase, pooling, input_mode):
     adaptive_config.task.phase = phase
+    adaptive_config.model.halting.input = input_mode
     adaptive_config.model.halting.pooling = pooling
     model = build_egnn(adaptive_config.model, "mu")
     task = AdaptiveRegressionTask(adaptive_config.task, 0, "D", TargetTransform())
@@ -146,6 +153,10 @@ def test_only_selected_parameters_update(adaptive_config, batch, phase, pooling)
     if phase == "halting":
         assert not model.operators.training
         assert model.execution.controller.training
+        if input_mode == "gru":
+            for prefix in ("execution.controller.gru.", "execution.controller.score_head."):
+                assert any(not torch.equal(before[key], value)
+                           for key, value in model.state_dict().items() if key.startswith(prefix))
 
 
 def test_predictor_batch_shares_one_depth_and_validation_skips_controller(
@@ -427,7 +438,10 @@ def test_initialization_rejects_mismatches(adaptive_config, samples, tmp_path, s
 
 
 @pytest.mark.parametrize("pooling", ["sum", "sum_max_var"])
-def test_two_stage_application_and_resume(adaptive_config, samples, tmp_path, monkeypatch, pooling):
+@pytest.mark.parametrize("input_mode", ["delta_current_previous", "gru"])
+def test_two_stage_application_and_resume(
+    adaptive_config, samples, tmp_path, monkeypatch, pooling, input_mode,
+):
     config = adaptive_config
     config.output_root = str(tmp_path)
     # A fixed scheduler horizon permits resuming from epoch 1 to epoch 2.
@@ -438,11 +452,16 @@ def test_two_stage_application_and_resume(adaptive_config, samples, tmp_path, mo
     monkeypatch.setitem(DATASETS, "qm9", lambda *args: bundle)
     source = train(config)
     config.task.phase = "halting"
-    config.model.halting.input = "delta_current_previous"
+    config.model.halting.input = input_mode
     config.model.halting.pooling = pooling
     with pytest.raises(ValueError, match="requires init_from or resume"):
         train(config)
     config.init_from = str(source / "checkpoints/best.pt")
+    if input_mode == "gru":
+        legacy_predictor = load_checkpoint(config.init_from)
+        legacy_predictor["config"]["model"]["halting"].pop("input")
+        legacy_predictor["config"]["model"]["halting"].pop("pooling")
+        torch.save(legacy_predictor, config.init_from)
     destination = train(config)
     path, report = evaluate_halting(destination / "checkpoints/best.pt", "cpu", batch_size=1)
     calibration = load_checkpoint(destination / "checkpoints/best.pt")["calibration"]
@@ -483,6 +502,10 @@ def test_two_stage_application_and_resume(adaptive_config, samples, tmp_path, mo
     with pytest.raises(ValueError, match="configuration mismatch: model"):
         train(config)
     config.model.halting.pooling = pooling
+    config.model.halting.input = "delta" if input_mode == "gru" else "gru"
+    with pytest.raises(ValueError, match="configuration mismatch: model"):
+        train(config)
+    config.model.halting.input = input_mode
     config.task.phase = "predictor"
     with pytest.raises(ValueError, match="configuration mismatch: task"):
         train(config)

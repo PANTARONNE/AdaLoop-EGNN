@@ -31,6 +31,19 @@ PyG 标签直接读取，不额外扣除原子参考值；zpve 为 eV，U0 是�
 `delta_current_previous` 沿特征维拼接 $[\Delta h_v^{(t)}, h_v^{(t)}, h_v^{(t-1)}]$。
 `delta_initial` 沿特征维拼接 $[\Delta h_v^{(t)}, h_v^{(0)}]$，其中 $h_v^{(0)}$ 是初始化器的原始表示。
 `current_previous` 沿特征维拼接 $[h_v^{(t)}, h_v^{(t-1)}]$，输入维度为 $2H$。
+`gru` 使用单层单向 GRU 汇总每个原子从初始化到本轮的历史：
+
+$$
+r_v^{(-1)}=0,\qquad
+r_v^{(0)}=\operatorname{GRUCell}(h_v^{(0)},r_v^{(-1)}),\qquad
+r_v^{(t)}=\operatorname{GRUCell}(h_v^{(t)},r_v^{(t-1)}).
+$$
+
+GRU 输入宽度为 $H$，隐藏宽度为 $C=\texttt{model.halting.hidden\_dim}$，参数在所有原子与轮次间共享。
+本轮 $r_v^{(t)}$ 直接池化并输入图网络，不再经过节点 MLP。
+GRU 使用 PyTorch 默认初始化，无 dropout；历史状态每次模型调用从零开始，训练时不截断跨轮梯度。
+在线退出时，GRU 状态与仍然活跃的原子同步裁剪。预测器阶段和最大深度为 1 时不执行 GRU。
+
 `model.halting.pooling` 独立选择节点网络输出的聚合方式。默认 `sum` 对每个分子计算
 
 $$
@@ -44,7 +57,8 @@ g_t=\left[\sum_v z_v,\; \max_v z_v,\; \frac{1}{N}\sum_v(z_v-\bar z)^2\right],
 \qquad s_t=\rho(g_t).
 $$
 
-其中 $\bar z=\frac{1}{N}\sum_v z_v$。方差的分母为分子节点数 $N$，单原子分子的方差为零。统计量取自节点 MLP 的输出。
+其中 $\bar z=\frac{1}{N}\sum_v z_v$。方差的分母为分子节点数 $N$，单原子分子的方差为零。
+普通输入的统计量取自节点 MLP 的输出；`gru` 模式令 $z_v=r_v^{(t)}$，直接统计 GRU 隐藏状态。
 
 | `input` | `pooling` | 节点网络 $\phi$ | 图网络 $\rho$ |
 |---|---|---|---|
@@ -56,11 +70,14 @@ $$
 | `delta_current_previous` | `sum_max_var` | `3H → C → C` | `3C → C → 1` |
 | `delta_initial` | `sum_max_var` | `2H → C → C` | `3C → C → 1` |
 | `current_previous` | `sum_max_var` | `2H → C → C` | `3C → C → 1` |
+| `gru` | `sum` | `GRUCell(H, C)` | `C → C → 1` |
+| `gru` | `sum_max_var` | `GRUCell(H, C)` | `3C → C → 1` |
 
-旧 checkpoint 缺少 `pooling` 字段时使用 `sum`。切换聚合方式时通过 `init_from`
-复用预测器开启新停止器训练；恢复训练 `resume` 要求聚合配置与 checkpoint 一致。
+旧 checkpoint 缺少 `input` 或 `pooling` 字段时分别使用 `delta` 或 `sum`。
+切换输入或聚合方式时通过 `init_from` 复用预测器开启新停止器训练；
+恢复训练 `resume` 要求输入、聚合方式及隐藏维度等模型配置与 checkpoint 一致。
 
-隐藏层均使用 SiLU，
+MLP 隐藏层均使用 SiLU（GRU 使用标准 sigmoid 门和 tanh 候选状态），
 末层为带偏置的线性层。`model.halting.hidden_dim` 指定宽度 $C$，默认 64。
 参数跨深度共享，输出对原子排列不变。初始到达概率为 1。每层的停止概率为到达概率乘以 sigmoid(score)，
 继续到下一层的概率为到达概率乘以 (1 − sigmoid(score))。末层接收剩余概率。
@@ -87,6 +104,11 @@ K=1 时损失为零，命中率为 1。
 ```bash
 python scripts/train.py experiment=qm9_adaloop_egnn_predictor task.target=mu
 python scripts/train.py experiment=qm9_adaloop_egnn_halting task.target=mu \
+  init_from=outputs/<predictor_run>/checkpoints/best.pt
+
+# 使用全部循环历史与 sum/max/variance 池化
+python scripts/train.py experiment=qm9_adaloop_egnn_halting task.target=mu \
+  model.halting.input=gru model.halting.pooling=sum_max_var \
   init_from=outputs/<predictor_run>/checkpoints/best.pt
 ```
 
