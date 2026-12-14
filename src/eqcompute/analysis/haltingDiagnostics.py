@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 
 from eqcompute.evaluation.predict import load_evaluation
+from eqcompute.tasks.adaptiveRegression import max_net_gain
 
 
 def output_directory(checkpoint_path, output):
@@ -32,11 +33,12 @@ def collect_trajectories(checkpoint_path, splits, device="auto", batch_size=None
             checkpoint_path, split, device, batch_size
         )
         model.eval()
-        errors, oracle_depths, stop_depths, stop_probabilities = [], [], [], []
+        gain = model.execution.inference_rule == "max_net_gain"
+        errors, oracle_depths, stop_depths, scores = [], [], [], []
         sample_ids, targets = [], []
         for batch in loader:
             batch = batch.to(device_obj)
-            full = task.predict(model, batch, execution_mode="argmax")
+            full = task.predict(model, batch, execution_mode="full" if gain else "argmax")
             target = task.targets(batch)
             depth_errors = task.depth_errors(full, target)
             if not torch.isfinite(depth_errors).all():
@@ -45,7 +47,8 @@ def collect_trajectories(checkpoint_path, splits, device="auto", batch_size=None
             errors.append(depth_errors.cpu())
             oracle_depths.append(oracle.cpu() + 1)
             stop_depths.append(full.adaptive.halt_depth.cpu())
-            stop_probabilities.append(full.adaptive.stop_probabilities.cpu())
+            values = full.adaptive.stop_scores if gain else full.adaptive.stop_probabilities
+            scores.append(values.cpu())
             sample_ids.extend(batch.sample_id)
             targets.extend(target.detach().cpu().flatten().tolist())
         if not errors:
@@ -53,8 +56,7 @@ def collect_trajectories(checkpoint_path, splits, device="auto", batch_size=None
         result[split] = {
             "errors": torch.cat(errors),
             "oracle_depth": torch.cat(oracle_depths),
-            "argmax_depth": torch.cat(stop_depths),
-            "stop_probabilities": torch.cat(stop_probabilities),
+            "halt_depth" if gain else "argmax_depth": torch.cat(stop_depths),
             "sample_id": sample_ids,
             "target": targets,
             "provenance": provenance,
@@ -64,8 +66,18 @@ def collect_trajectories(checkpoint_path, splits, device="auto", batch_size=None
             "target_mean": float(task.transform.mean),
             "target_scale": float(task.transform.scale),
             "max_depth": int(config.model.execution.depth),
-            "threshold": config.model.execution.get("threshold"),
+            "threshold": (
+                model.execution.threshold if gain else config.model.execution.get("threshold")
+            ),
         }
+        values = torch.cat(scores)
+        if gain:
+            gains = max_net_gain(result[split]["errors"])
+            result[split]["gain_mae"] = (
+                float((values - gains).abs().mean()) if values.numel() else 0.
+            )
+        else:
+            result[split]["stop_probabilities"] = values
     return result
 
 

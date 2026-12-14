@@ -34,6 +34,7 @@ def valid_policy(metadata):
     rule = metadata["inference_rule"]
     return (
         (rule == "first_nonnegative" and threshold == 0)
+        or (rule == "max_net_gain" and np.isfinite(threshold))
         or (rule == "stop_probability" and 0 <= threshold <= 1)
         or (rule == "cdf" and 0 < threshold < 1)
     )
@@ -63,7 +64,7 @@ def read_table(path):
         raise ValueError("Expected adaptive diagnostic analysis")
     for key in ("target_scale", "threshold"):
         value = float(metadata[key])
-        if not np.isfinite(value) or value < 0:
+        if not np.isfinite(value):
             raise ValueError(f"Invalid {key}")
     if float(metadata["target_scale"]) <= 0:
         raise ValueError("Invalid target scale or threshold")

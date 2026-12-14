@@ -55,12 +55,15 @@ class AdaptiveExecution(nn.Module):
         score = self.controller(controller_state, graph.batch_index, graph.num_graphs)
         return score, controller_state
 
-    @staticmethod
-    def _probability_step(score, reach):
+    def _probability_step(self, score, reach):
+        if self.inference_rule == "max_net_gain":
+            return None, reach
         conditional = score.sigmoid()
         return reach * conditional, reach * (1 - conditional)
 
     def _should_stop(self, score, probability, remaining):
+        if self.inference_rule == "max_net_gain":
+            return score.double() <= self.threshold
         if self.inference_rule == "first_nonnegative":
             return score >= 0
         if self.inference_rule == "cdf":
@@ -75,6 +78,8 @@ class AdaptiveExecution(nn.Module):
             raise ValueError("Adaptive execution requires shared operators")
         trace.validate(self.depth)
         mode = execution_mode or ("full" if self.training else "hard")
+        if mode == "argmax" and self.inference_rule == "max_net_gain":
+            raise ValueError("Gain regression has no probability argmax; use full execution")
         if mode == "predictor_full":
             return FixedDepthExecution(self.depth).run(
                 initializer, operators, readout, head, graph, context, trace
@@ -118,7 +123,8 @@ class AdaptiveExecution(nn.Module):
                 )
                 scores.append(score)
                 probability, reach = self._probability_step(score, reach)
-                probabilities.append(probability)
+                if probability is not None:
+                    probabilities.append(probability)
                 if mode != "argmax":
                     stop = self._should_stop(score, probability, reach)
                     depths = torch.where(stop & (depths == self.depth), depth, depths)
@@ -135,8 +141,9 @@ class AdaptiveExecution(nn.Module):
                     records[depth] = record
         values = torch.stack(list(predictions.values()), 1)
         stop_scores = torch.stack(scores, 1) if scores else values.new_empty((graph.num_graphs, 0))
-        probabilities.append(reach)
-        stop_probabilities = torch.stack(probabilities, dim=1)
+        stop_probabilities = None
+        if self.inference_rule != "max_net_gain":
+            stop_probabilities = torch.stack([*probabilities, reach], dim=1)
         if mode == "argmax":
             # The first maximum is the shallowest depth, including the final layer's mass.
             depths = stop_probabilities.argmax(dim=1) + 1

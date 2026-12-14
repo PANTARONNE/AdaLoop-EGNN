@@ -61,7 +61,8 @@ def test_egnn_backbone_presets_use_local_pyg_qm9(preset):
         assert list(config.trainer.halting_threshold_grid) == [
             0.01, 0.03, 0.05, 0.07, 0.08, 0.09, 0.10, 0.12, 0.15, 0.20, 0.30, 0.50,
         ]
-        assert config.model.execution.inference_rule == "stop_probability"
+        rule = "max_net_gain" if preset.endswith("halting") else "stop_probability"
+        assert config.model.execution.inference_rule == rule
         assert set(config.model.halting) == {"hidden_dim", "input", "pooling"}
         assert config.model.halting.input == "delta"
         assert config.model.halting.pooling == "sum"

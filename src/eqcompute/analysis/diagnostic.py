@@ -44,7 +44,10 @@ def _validate_stop(row, rule, threshold, depth, halt, maximum):
         for key in ("p", "q", "survival", "expected_depth"):
             _finite(row[key])
         return
-    if rule != "first_nonnegative":
+    if rule == "max_net_gain":
+        if row["stop_probability"] != "":
+            raise ValueError("Gain scores must not have a stop probability")
+    elif rule != "first_nonnegative":
         probability = _finite(row["stop_probability"])
         if not 0 <= probability <= 1:
             raise ValueError("Invalid stop probability")
@@ -55,7 +58,10 @@ def _validate_stop(row, rule, threshold, depth, halt, maximum):
     score = _finite(row["stop_score"])
     if rule == "cdf":
         return  # A CDF decision depends on the previous depths.
-    stop = score >= 0 if rule == "first_nonnegative" else probability > threshold
+    if rule == "max_net_gain":
+        stop = score <= threshold
+    else:
+        stop = score >= 0 if rule == "first_nonnegative" else probability > threshold
     if (depth < halt and stop) or (depth == halt and not stop):
         raise ValueError("Stopping decision disagrees with halt_depth")
 

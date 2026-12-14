@@ -57,8 +57,12 @@ def write_adaptive_predictions(
                 )
                 if mode == "diagnostic":
                     scores = info.stop_scores.cpu()
-                    probabilities = info.stop_probabilities.cpu()
-                    if not torch.isfinite(scores).all() or not torch.isfinite(probabilities).all():
+                    probabilities = info.stop_probabilities
+                    if probabilities is not None:
+                        probabilities = probabilities.cpu()
+                        if not torch.isfinite(probabilities).all():
+                            raise FloatingPointError("Non-finite stop probability")
+                    if not torch.isfinite(scores).all():
                         raise FloatingPointError("Non-finite stop score")
                 for depth, normalized in predictions.items():
                     values = task.transform.decode(normalized).flatten().cpu()
@@ -76,7 +80,10 @@ def write_adaptive_predictions(
                         if mode == "diagnostic":
                             row.update(
                                 readout_depth=depth, valid_depth=True,
-                                stop_probability=probabilities[index, depth - 1].item(),
+                                stop_probability=(
+                                    probabilities[index, depth - 1].item()
+                                    if probabilities is not None else None
+                                ),
                                 stop_score=(
                                     scores[index, depth - 1].item()
                                     if depth <= scores.shape[1] else None

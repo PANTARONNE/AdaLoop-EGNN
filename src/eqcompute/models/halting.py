@@ -1,5 +1,7 @@
 """Node-level halting inputs and permutation-invariant graph scores."""
 
+import math
+
 import torch
 from torch import nn
 
@@ -119,6 +121,11 @@ class LegacyCDFController(nn.Module):
 def stop_policy(execution):
     """An absent rule identifies older signed-increment checkpoints."""
     rule = execution.get("inference_rule", "first_nonnegative")
+    if rule == "max_net_gain":
+        threshold = execution.get("threshold", 0.0)
+        if type(threshold) not in (int, float) or not math.isfinite(threshold):
+            raise ValueError("Gain threshold must be a finite number")
+        return {"inference_rule": rule, "threshold": float(threshold)}
     threshold = execution.get("threshold", 0.0 if rule == "first_nonnegative" else 0.5)
     if rule not in ("stop_probability", "first_nonnegative", "cdf"):
         raise ValueError(f"Unknown stopping rule: {rule}")

@@ -14,6 +14,7 @@ from eqcompute.tasks.targetTransform import TargetTransform
 @pytest.mark.parametrize("rule,threshold", [
     ("stop_probability", 0.5), ("stop_probability", 0.1),
     ("first_nonnegative", 0.0), ("cdf", 0.5),
+    ("max_net_gain", -0.1), ("max_net_gain", 2.0),
 ])
 def test_hard_and_diagnostic_exports(adaptive_config, samples, tmp_path, rule, threshold):
     if rule == "first_nonnegative":
@@ -47,8 +48,13 @@ def test_hard_and_diagnostic_exports(adaptive_config, samples, tmp_path, rule, t
         assert row["executed_depth"] == row["halt_depth"]
         assert all(int(r["executed_depth"]) == 4 for r in trajectory)
         assert trajectory[-1]["stop_score"] == ""
-        assert sum(float(r["stop_probability"]) for r in trajectory) == pytest.approx(1.)
+        if rule == "max_net_gain":
+            assert all(r["stop_probability"] == "" for r in trajectory)
+            decisions = [float(r["stop_score"]) <= threshold for r in trajectory[:-1]]
+            assert (decisions + [True]).index(True) + 1 == int(row["halt_depth"])
+            continue
         masses = [float(r["stop_probability"]) for r in trajectory]
+        assert sum(masses) == pytest.approx(1.)
         if rule == "stop_probability":
             decisions = [mass > threshold for mass in masses[:-1]]
         elif rule == "cdf":

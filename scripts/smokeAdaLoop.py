@@ -18,7 +18,8 @@ from eqcompute.training.checkpoint import load_checkpoint
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run_smoke(data_root, output_root, device="auto", normalization="mad"):
+def run_smoke(data_root, output_root, device="auto", normalization="mad",
+              inference_rule="stop_probability"):
     data_root = Path(data_root).resolve()
     if not (data_root / "processed/data_v3.pt").is_file():
         raise FileNotFoundError("Smoke requires an existing local PyG QM9 processed/data_v3.pt")
@@ -35,6 +36,8 @@ def run_smoke(data_root, output_root, device="auto", normalization="mad"):
     config.trainer.epochs = 1
     predictor_output = train(config)
     config.task.phase = "halting"
+    config.model.execution.inference_rule = inference_rule
+    gain = inference_rule == "max_net_gain"
     config.trainer.epochs = 2
     config.init_from = str(predictor_output / "checkpoints/best.pt")
     output = train(config)
@@ -58,7 +61,8 @@ def run_smoke(data_root, output_root, device="auto", normalization="mad"):
             hard = task.predict(model, batch, execution_mode="hard")
             torch.testing.assert_close(full.prediction, hard.prediction, atol=1e-5, rtol=1e-5)
             thresholds = full.prediction.new_tensor([model.execution.threshold], dtype=torch.double)
-            replay = replay_thresholds(full.adaptive.stop_probabilities, thresholds)[0] + 1
+            scores = full.adaptive.stop_scores if gain else full.adaptive.stop_probabilities
+            replay = replay_thresholds(scores, thresholds, inference_rule)[0] + 1
             torch.testing.assert_close(replay, hard.adaptive.halt_depth)
             if not torch.equal(full.adaptive.halt_depth, hard.adaptive.halt_depth):
                 raise AssertionError("Compact and full stopping depths differ")
@@ -73,13 +77,12 @@ def run_smoke(data_root, output_root, device="auto", normalization="mad"):
         )
     with (output / "predictions/test_best_adaptive.csv").open() as handle:
         rows = list(csv.DictReader(handle))
+    key = "validation_gain_mae" if gain else "validation_argmax_accuracy"
     with (output / "metrics.csv").open() as handle:
-        best_row = max(
-            csv.DictReader(handle), key=lambda row: float(row["validation_argmax_accuracy"])
-        )
+        best_row = (min if gain else max)(csv.DictReader(handle), key=lambda row: float(row[key]))
     best = load_checkpoint(checkpoint_path)
     assert best["epoch"] + 1 == int(best_row["epoch"])
-    assert best["best_value"] == float(best_row["validation_argmax_accuracy"])
+    assert best["best_value"] == float(best_row[key])
     summary = {
         **metadata, "predictor_epochs": 1, "halting_epochs": 2,
         "predictor_output": str(predictor_output),
@@ -90,7 +93,7 @@ def run_smoke(data_root, output_root, device="auto", normalization="mad"):
         "validation_mae": best["calibration"]["mae"],
         "validation_halt_accuracy": best["calibration"]["halt_accuracy"],
         "threshold": model.execution.threshold,
-        "validation_argmax_accuracy": best["best_value"],
+        key: best["best_value"], "inference_rule": inference_rule,
         "purpose": "local_real_data_acceptance",
         "test": metric.compute(), "max_normalized_full_hard_difference": maximum_difference,
         "halting_consistency": 1.0,
@@ -106,9 +109,11 @@ def main():
     parser.add_argument("--output-root", default=str(ROOT / "outputs"))
     parser.add_argument("--device", default="auto")
     parser.add_argument("--normalization", choices=["mad", "standard", "none"], default="mad")
+    parser.add_argument("--inference-rule", choices=["max_net_gain", "stop_probability"],
+                        default="stop_probability")
     args = parser.parse_args()
     output, summary = run_smoke(
-        args.data_root, args.output_root, args.device, args.normalization
+        args.data_root, args.output_root, args.device, args.normalization, args.inference_rule
     )
     print(json.dumps(summary, indent=2))
     print(f"Smoke output: {output}")

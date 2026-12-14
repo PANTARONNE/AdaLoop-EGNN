@@ -79,7 +79,11 @@ $$
 
 MLP 隐藏层均使用 SiLU（GRU 使用标准 sigmoid 门和 tanh 候选状态），
 末层为带偏置的线性层。`model.halting.hidden_dim` 指定宽度 $C$，默认 64。
-参数跨深度共享，输出对原子排列不变。初始到达概率为 1。每层的停止概率为到达概率乘以 sigmoid(score)，
+参数跨深度共享，输出对原子排列不变。停止器实验默认采用 `max_net_gain`，线性层直接预测有符号收益。
+在首次预测收益小于等于验证集校准阈值时退出，末层强制停止。
+
+原概率模式使用 `model.execution.inference_rule=stop_probability`。
+初始到达概率为 1。每层的停止概率为到达概率乘以 sigmoid(score)，
 继续到下一层的概率为到达概率乘以 (1 − sigmoid(score))。末层接收剩余概率。
 在线推理在当前层停止概率首次严格超过校准阈值时退出，末层强制停止。
 
@@ -87,12 +91,19 @@ MLP 隐藏层均使用 SiLU（GRU 使用标准 sigmoid 门和 tanh 候选状态�
 |---|---|
 | `random_depth` | 预测器训练。每个 batch 均匀采样一个深度，用该深度的归一化误差训练 |
 | `predictor_full` | 预测器验证。展开全部深度，按原单位的逐分子最优 MAE 选择 checkpoint |
-| `argmax` | 停止器训练与验证。计算全部预测与前 $K-1$ 个停止分数，选择概率最高的最浅层 |
-| `full` | 完整展开，按在线停止规则选层 |
+| `argmax` | 概率停止器训练与验证。计算全部预测与前 $K-1$ 个停止分数，选择概率最高的最浅层 |
+| `full` | 净收益停止器训练与验证。完整展开，按在线停止规则选层，收益损失使用所有非末层 |
 | `diagnostic` | 完整展开，按需导出各深度的表示快照 |
 | `hard` | 默认推理。在 eval 与 inference_mode/no_grad 下按分子退出，压缩后续计算的节点和边 |
 
-## 最优停止路径的负对数似然
+## 最大净收益回归
+
+记 $e_{i,t}=|\hat y_{i,t}-y_i|$ 为反归一化后的性质绝对误差。对每个 $t<K$，
+监督标签为 $G_{i,t}=e_{i,t}-\min_{t<j\le K} e_{i,j}$。最小值只在严格后续深度上计算，
+保留负收益。标签不额外扣除逐层成本。停止器从当前及历史特征预测收益，真实标签只用于监督和评估。
+损失和 `gain_mae` 均为所有分子、所有非末层的收益绝对误差均值。$K=1$ 时记为零并跳过更新。
+
+## 概率模式的最优停止路径负对数似然
 
 每个分子的目标层是物理单位下绝对误差最小的第一层。设该层为 t，训练损失为
 −log(p_t)。对目标层之前的 logits 计算标签为 0 的 BCE，对目标层的 logit
@@ -121,7 +132,7 @@ python scripts/train.py experiment=qm9_adaloop_egnn_halting task.target=mu \
 本地真实 QM9 短程验收：
 
 ```bash
-python scripts/smokeAdaLoop.py --data-root data/qm9 --device auto
+python scripts/smokeAdaLoop.py --data-root data/qm9 --device auto --inference-rule max_net_gain
 ```
 
 脚本要求已有 `processed/data_v3.pt`，不下载数据。使用 mu、MAD、128/32/32 个分子，
@@ -133,7 +144,9 @@ python scripts/smokeAdaLoop.py --data-root data/qm9 --device auto
 **Checkpoint 与日志**
 
 `last.pt` 每 epoch 保存 model/controller、optimizer、scheduler、task 阶段、transform 和 RNG。
-两个阶段均从第一轮起选择 `best.pt`：预测器按 oracle validation MAE，停止器按最高 validation_argmax_accuracy（并列保留最早一轮）。
+两个阶段均从第一轮起选择 `best.pt`。预测器按最低 oracle validation MAE，
+净收益停止器按最低 `validation_gain_mae`，概率停止器按最高 `validation_argmax_accuracy`。并列保留最早一轮。
+续训须沿用原停止规则。恢复旧概率停止器需添加 `model.execution.inference_rule=stop_probability`。
 同阶段恢复使用对应配置，保留原运行的配置覆盖参数，例如：
 
 ```bash
@@ -148,19 +161,24 @@ python scripts/train.py experiment=qm9_adaloop_egnn_halting \
 旧联合训练 checkpoint 不兼容，不实现从旧 Loop 权重迁移。
 
 `metrics.csv` 的指标按样本数加权。两个阶段分别记录在各自运行目录中。
-停止器阶段的 `loss` 是最优路径 NLL（自然对数）。训练和逐轮验证的
+净收益模式记录 `train_gain_mae` 和 `validation_gain_mae`。概率模式的 `loss` 是最优路径 NLL（自然对数）。其训练和逐轮验证的
 `argmax_accuracy` 和 `argmax_mae` 均按非条件停止概率最大的最浅层计算。
 `oracle_mae` 是逐分子最小绝对误差的均值。`train_executed_depth` 记录训练完整展开的深度 K。
 
 训练结束时，最佳权重在验证集上完整展开一次，
 扫描 `trainer.halting_threshold_grid`（Hydra 支持整列表覆盖）。
-命中数相同时优先选择总停止深度较小、随后阈值较小的方案。
+两种模式都最大化 Oracle 深度命中数，相同时优先选择总停止深度较小、随后阈值较小的方案。
+净收益网格可包含任意有限实数，单位与目标性质一致。概率网格仍限制在 [0, 1]。
 `validation_threshold_sweep.csv` 记录各候选的指标，`best.pt` 的 `calibration` 保存选定阈值。
 预测导出和诊断使用该阈值。独立测试命令将结果写入运行目录的 `test_halting_metrics.json`。
 
 ```bash
 python scripts/evalHalting.py --checkpoint outputs/HALTING_RUN/checkpoints/best.pt --device cuda:0
+python scripts/evalHalting.py --checkpoint outputs/HALTING_RUN/checkpoints/best.pt --thresholds -0.01 0 0.01
 ```
+
+净收益模式下 `--threshold` 临时覆盖校准值，`--thresholds` 指定扫描列表，`--sweep` 复用校准网格。
+扫描对一次完整展开的结果回放，保存 `test_threshold_sweep.csv`，不在测试集选择阈值。
 
 **预测、Oracle 与结构指标**
 
@@ -173,6 +191,7 @@ python scripts/predict.py --checkpoint outputs/<run>/checkpoints/best.pt \
 上述停止推理示例应使用停止器阶段 checkpoint；预测器阶段的停止器尚未训练。
 自适应默认输出 `test_best_adaptive.csv`，一行对应一个分子，含 hard 预测与停止/执行深度。
 diagnostic 输出 `validation_best_diagnostic_by_depth.csv`，含逐层预测、stop_probability 和 stop_score，末轮强制退出时该分数留空。
+净收益模式将预测收益写入 stop_score，stop_probability 留空。
 所有文件保存 checkpoint 哈希、split ID、checkpoint 的停止策略与阈值 和执行模式。
 旧 fixed checkpoint 仍输出原 `*_by_depth.csv`；`evalDepth.py` 仅汇总 fixed 模型。
 

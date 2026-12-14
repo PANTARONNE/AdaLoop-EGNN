@@ -25,8 +25,8 @@ class AdaptiveInfo:
     halt_depth: Tensor
     executed_depth: Tensor
     valid_depth_mask: Tensor
-    stop_scores: Tensor | None = None  # [B, K-1] for full and diagnostic execution.
-    stop_probabilities: Tensor | None = None  # [B, K], including forced final mass.
+    stop_scores: Tensor | None = None  # [B, K-1] raw logits or signed gains.
+    stop_probabilities: Tensor | None = None  # [B, K] including final mass, absent for gains.
 
 
 @dataclass

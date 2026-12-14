@@ -6,6 +6,12 @@ from eqcompute.models.trace import TraceSpec
 from eqcompute.tasks.regression import RegressionTask
 
 
+def max_net_gain(errors):
+    """Signed improvement over the current error at the best strictly later depth."""
+    future_min = errors[:, 1:].flip(1).cummin(dim=1).values.flip(1)
+    return errors[:, :-1] - future_min
+
+
 def path_nll(stop_scores, oracle_index):
     """Sum binary log losses along each oracle path, then average over molecules."""
     steps = torch.arange(stop_scores.shape[1], device=stop_scores.device)
@@ -21,6 +27,7 @@ class AdaptiveRegressionTask(RegressionTask):
 
     def __init__(self, config, target_index, unit, transform):
         super().__init__(config, target_index, unit, transform)
+        self.halting_loss = "path_nll"
         if config.phase not in ("predictor", "halting"):
             raise ValueError("phase must be predictor or halting")
 
@@ -28,6 +35,9 @@ class AdaptiveRegressionTask(RegressionTask):
         """Apply before constructing the optimizer, including on resume."""
         model.requires_grad_(self.config.phase == "predictor")
         model.execution.controller.requires_grad_(self.config.phase == "halting")
+        self.halting_loss = (
+            "gain_mae" if model.execution.inference_rule == "max_net_gain" else "path_nll"
+        )
 
     def _training_mode(self, model):
         if self.config.phase == "halting":
@@ -49,22 +59,30 @@ class AdaptiveRegressionTask(RegressionTask):
             self._training_mode(model)
         if self.config.phase == "predictor":
             return self._run_predictor(model, batch, stage)
-        output = self.predict(model, batch, execution_mode="argmax")
+        gain = model.execution.inference_rule == "max_net_gain"
+        output = self.predict(model, batch, execution_mode="full" if gain else "argmax")
         target = self.targets(batch)
         info = output.adaptive
         errors = self.depth_errors(output, target)
         oracle, oracle_index = errors.min(dim=1, keepdim=True)
         oracle_index = oracle_index.squeeze(1)
-        loss = path_nll(info.stop_scores, oracle_index)
-        argmax_index = info.halt_depth - 1
-        statistics = {
-            "argmax_accuracy": (argmax_index == oracle_index).double().mean().item(),
-            "argmax_within_one_accuracy": (
-                (argmax_index - oracle_index).abs() <= 1
-            ).double().mean().item(),
-            "argmax_mae": errors.gather(1, argmax_index[:, None]).mean().item(),
-            "oracle_mae": oracle.mean().item(),
-        }
+        statistics = {"oracle_mae": oracle.mean().item()}
+        if gain:
+            loss = (
+                F.l1_loss(info.stop_scores, max_net_gain(errors))
+                if info.stop_scores.numel() else errors.new_zeros(())
+            )
+            statistics["gain_mae"] = loss.detach().item()
+        else:
+            loss = path_nll(info.stop_scores, oracle_index)
+            argmax_index = info.halt_depth - 1
+            statistics.update(
+                argmax_accuracy=(argmax_index == oracle_index).double().mean().item(),
+                argmax_within_one_accuracy=(
+                    (argmax_index - oracle_index).abs() <= 1
+                ).double().mean().item(),
+                argmax_mae=errors.gather(1, argmax_index[:, None]).mean().item(),
+            )
         if stage == "train":
             statistics["executed_depth"] = info.executed_depth.float().mean().item()
         return TaskResult(
@@ -107,10 +125,11 @@ class AdaptiveRegressionTask(RegressionTask):
     def state_dict(self):
         state = {**super().state_dict(), "phase": self.config.phase}
         if self.config.phase == "halting":
-            state["halting_loss"] = "path_nll"
+            state["halting_loss"] = self.halting_loss
         return state
 
     def load_state_dict(self, state):
         if state["phase"] != self.config.phase:
             raise ValueError("Checkpoint phase mismatch")
+        self.halting_loss = state.get("halting_loss", "path_nll")
         super().load_state_dict(state)

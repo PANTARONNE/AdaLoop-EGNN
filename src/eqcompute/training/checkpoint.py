@@ -66,6 +66,6 @@ def require_current_controller(config):
         )
     if (
         config["task"].get("phase") == "halting"
-        and execution.get("inference_rule") != "stop_probability"
+        and execution.get("inference_rule") not in ("stop_probability", "max_net_gain")
     ):
-        raise ValueError("Halting training requires stop_probability and the path_nll loss")
+        raise ValueError("Halting requires stop_probability (path_nll) or max_net_gain (gain_mae)")

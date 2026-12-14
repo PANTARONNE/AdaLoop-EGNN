@@ -116,7 +116,14 @@ python scripts/train.py experiment=qm9_adaloop_egnn_halting task.target=mu \
 
 也可将 `input` 设为 `delta` 使用差分输入。旧 checkpoint 缺少 `pooling` 时按 `sum` 加载。
 切换输入或聚合方式时通过 `init_from` 开始新停止器训练，`resume` 要求沿用原配置。
-每层的停止概率是到达该层的概率与当前条件停止概率的乘积，末层接收剩余概率。
+
+**默认停止器**使用 `model.execution.inference_rule=max_net_gain`。令 `e_t` 为原单位下的绝对误差，
+停止器在每个非末层直接预测 `G_t = e_t - min(e_j, j > t)`。若后续各层误差均更大，则收益为负。
+训练和验证均对所有分子、全部非末层的收益计算 MAE。按最低 `validation_gain_mae` 保存
+`best.pt`，并列保留最早轮次。推理在首次预测收益小于等于校准阈值时退出。
+
+**原概率模式**可通过 `model.execution.inference_rule=stop_probability` 启用。
+恢复旧概率停止器时也需指定此项。每层的停止概率是到达该层的概率与当前条件停止概率的乘积，末层接收剩余概率。
 
 训练和逐轮验证完整展开到第 K 层，按逐分子最浅最优层的停止路径计算负对数似然。
 逐轮的 `argmax_accuracy` 和 `argmax_mae` 使用停止概率最高的层，并列取最浅层。
@@ -130,14 +137,25 @@ python scripts/train.py experiment=qm9_adaloop_egnn_halting task.target=mu \
 来源路径和 SHA256 记录在 metadata 中。停止器阶段必须提供 `init_from` 或同阶段 `resume`。
 
 训练结束后，最佳权重在验证集上完整展开一次，扫描 `trainer.halting_threshold_grid`（Hydra 支持整列表覆盖）。
-在线规则在某层的停止概率首次严格超过阈值时退出，末层强制停止。
-命中数相同时优先选择总停止深度较小、随后阈值较小的方案。
+两种模式均在末层强制停止。概率模式在停止概率首次严格超过阈值时退出。
+净收益阈值与预测目标同单位，允许负数，可在训练命令中添加
+`'trainer.halting_threshold_grid=[-0.01,0,0.001,0.005,0.01,0.02,0.05]'`。
+校准优先选择命中最浅最优深度次数最多的阈值，平局时依次选择总停止深度较小、阈值较小的方案。
 `validation_threshold_sweep.csv` 记录各候选的指标，`best.pt` 的 `calibration` 保存选定阈值。
 预测导出和诊断使用该阈值。独立测试命令将结果写入运行目录的 `test_halting_metrics.json`。
 
 ```bash
 python scripts/evalHalting.py --checkpoint outputs/HALTING_RUN/checkpoints/best.pt --device cuda:0
+
+# 净收益模式可临时覆盖单个阈值、扫描指定列表或回放验证集校准网格
+python scripts/evalHalting.py --checkpoint outputs/HALTING_RUN/checkpoints/best.pt --threshold 0.01
+python scripts/evalHalting.py --checkpoint outputs/HALTING_RUN/checkpoints/best.pt --thresholds -0.01 0 0.01 0.05
+python scripts/evalHalting.py --checkpoint outputs/HALTING_RUN/checkpoints/best.pt --sweep
 ```
+
+单阈值的性质预测来自实际提前退出，另做完整展开以计算收益 MAE 和 Oracle 指标。
+多阈值共用一次完整展开，按各阈值回放退出决策并写入 `test_threshold_sweep.csv`。
+测试集只报告结果，不重新选阈值或修改 checkpoint。
 
 ### 基线与逐深度诊断
 
@@ -162,10 +180,10 @@ python scripts/train.py experiment=qm9_smoke
 AdaLoop 完整两阶段链路使用独立脚本：
 
 ```bash
-python scripts/smokeAdaLoop.py --data-root data/qm9 --device auto
+python scripts/smokeAdaLoop.py --data-root data/qm9 --device auto --inference-rule max_net_gain
 ```
 
-脚本调用正式 `train()`，分别训练预测器 1 轮、停止器 2 轮，
+省略 `--inference-rule` 时验收原概率模式。脚本调用正式 `train()`，分别训练预测器 1 轮、停止器 2 轮，
 检查预测器状态完全不变、完整展开与实际提前停止的预测和停止深度一致，
 并导出测试集预测及 `smoke_summary.json`。可用 `--normalization standard` 或 `none` 切换归一化，
 用 `--output-root` 指定输出位置。直接运行 `experiment=qm9_adaloop_egnn_smoke` 只覆盖预测器阶段。
@@ -238,7 +256,8 @@ python scripts/predict.py --checkpoint outputs/HALTING_RUN/checkpoints/best.pt \
 
 默认 `hard` 模式实际提前退出，已停止分子的节点和边从后续计算中移除，
 输出 `test_best_adaptive.csv`。`diagnostic` 完整展开所有深度，
-输出 `validation_best_diagnostic_by_depth.csv`，含逐层预测、stop_probability、停止分数（末轮留空）及深度统计。
+输出 `validation_best_diagnostic_by_depth.csv`，含逐层预测、停止分数（末轮留空）及深度统计。
+净收益模式下 `stop_score` 为预测收益，`stop_probability` 留空。
 预测器阶段的停止器尚未训练，其停止结果不作为推理性能报告。
 
 预测支持 `--device auto|cpu|cuda:0`、`--batch-size` 和 `--overwrite`；已有输出默认拒绝覆盖。

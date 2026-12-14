@@ -22,8 +22,13 @@ def load_evaluation(
             raise ValueError("Test evaluation requires a halting best.pt")
         if checkpoint.get("best_metric") == "argmax_accuracy" and not checkpoint.get("calibration"):
             raise ValueError("The argmax best.pt has not completed validation calibration")
+        if checkpoint["config"]["model"]["execution"].get("inference_rule") == "max_net_gain":
+            if checkpoint.get("best_metric") != "gain_mae" or not checkpoint.get("calibration"):
+                raise ValueError("Gain best.pt requires gain_mae and validation calibration")
     config = OmegaConf.create(checkpoint["config"])
     config.model.execution = evaluation_execution(checkpoint)
+    if require_halting_best and "threshold_grid" in checkpoint.get("calibration", {}):
+        config.trainer.halting_threshold_grid = checkpoint["calibration"]["threshold_grid"]
     if config.model.execution.get("inference_rule") == "cdf" and (
         "execution.controller.network.0.weight" not in checkpoint["model"]
     ):

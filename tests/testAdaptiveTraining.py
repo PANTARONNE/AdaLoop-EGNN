@@ -15,7 +15,7 @@ from eqcompute.factories import DATASETS
 from eqcompute.metrics.regression import RegressionMetrics
 from eqcompute.models.iterative import build_egnn
 from eqcompute.models.trace import AdaptiveInfo, ModelOutput
-from eqcompute.tasks.adaptiveRegression import AdaptiveRegressionTask
+from eqcompute.tasks.adaptiveRegression import AdaptiveRegressionTask, max_net_gain
 from eqcompute.tasks.targetTransform import TargetTransform
 from eqcompute.training.checkpoint import load_checkpoint, seed_everything
 from eqcompute.training.initialization import initialize_halting
@@ -206,6 +206,57 @@ def test_oracle_metrics_denormalization_ties_and_uneven_batches(
     assert metrics["loss"] == pytest.approx(errors.abs().mean().item() / 2.)
 
 
+def test_signed_gain_targets_and_replay():
+    errors = torch.tensor([[5., 3., 1., 2., 1.5], [1., 1., 2., 3., 4.]])
+    gains = max_net_gain(errors)
+    assert gains.tolist() == [[4., 2., -.5, .5], [0., -1., -1., -1.]]
+    assert max_net_gain(errors[:, :1]).shape == (2, 0)
+    grid = threshold_grid([4, -2, -.5, 0, -.5], "max_net_gain")
+    assert grid == [-2, -.5, 0, 4]
+    stops = replay_thresholds(gains, torch.tensor(grid), "max_net_gain")
+    assert stops.tolist() == [[4, 4], [2, 1], [2, 0], [0, 0]]
+    assert replay_thresholds(gains[:, :0], torch.tensor(grid), "max_net_gain").sum() == 0
+    for invalid in ([], [True], [math.inf], [math.nan]):
+        with pytest.raises(ValueError):
+            threshold_grid(invalid, "max_net_gain")
+
+
+@pytest.mark.parametrize("pooling", ["sum", "sum_max_var"])
+@pytest.mark.parametrize("input_mode", ["delta", "gru"])
+def test_gain_regression(adaptive_config, batch, input_mode, pooling):
+    adaptive_config.task.phase = "halting"
+    adaptive_config.model.execution.inference_rule = "max_net_gain"
+    adaptive_config.model.halting.input = input_mode
+    adaptive_config.model.halting.pooling = pooling
+    model = build_egnn(adaptive_config.model, "mu")
+    task = AdaptiveRegressionTask(adaptive_config.task, 0, "D", TargetTransform(2.5, 2.))
+    task.configure_model(model)
+    result = task.run(model, batch, "train")
+    full = task.predict(model, batch, execution_mode="full")
+    assert full.adaptive.stop_probabilities is None
+    values = torch.cat(list(full.predictions_by_depth.values()), 1)
+    errors = (values * 2 + 2.5 - task.targets(batch)).abs()
+    target = torch.stack([errors[:, i] - errors[:, i+1:].amin(1) for i in range(3)], 1)
+    expected = (target - full.adaptive.stop_scores).abs().mean()
+    torch.testing.assert_close(result.loss, expected)
+    assert result.statistics["gain_mae"] == pytest.approx(expected.item())
+    result.loss.backward()
+    for name, parameter in model.named_parameters():
+        if name.startswith("execution.controller."):
+            assert torch.isfinite(parameter.grad).all()
+        else:
+            assert parameter.grad is None
+    model.eval()
+    with torch.inference_mode():
+        grid = torch.tensor([-10., 0., 10.])
+        replay = replay_thresholds(full.adaptive.stop_scores, grid, "max_net_gain")
+        for threshold, indices in zip(grid.tolist(), replay, strict=True):
+            model.execution.threshold = threshold
+            hard = task.predict(model, batch, execution_mode="hard")
+            torch.testing.assert_close(hard.adaptive.halt_depth, indices + 1)
+            torch.testing.assert_close(hard.prediction, values.gather(1, indices[:, None]))
+
+
 def test_halting_nll_and_argmax_metric(adaptive_config, batch):
     adaptive_config.task.phase = "halting"
     model = build_egnn(adaptive_config.model, "mu")
@@ -320,8 +371,10 @@ def test_invalid_threshold_grid(values):
         threshold_grid(values)
 
 
-def test_single_depth_halting_skips_updates(adaptive_config, samples, tmp_path):
+@pytest.mark.parametrize("rule", ["stop_probability", "max_net_gain"])
+def test_single_depth_halting_skips_updates(adaptive_config, samples, tmp_path, rule):
     adaptive_config.task.phase = "halting"
+    adaptive_config.model.execution.inference_rule = rule
     adaptive_config.model.execution.depth = 1
     trainer, training, validation = assemble(adaptive_config, samples, tmp_path / "single")
     before = {k: v.clone() for k, v in trainer.model.state_dict().items()}
@@ -334,8 +387,73 @@ def test_single_depth_halting_skips_updates(adaptive_config, samples, tmp_path):
     assert float(row["train_executed_depth"]) == 1.
     for stage in ("train", "validation"):
         assert float(row[f"{stage}_loss"]) == 0.
-        assert float(row[f"{stage}_argmax_accuracy"]) == 1.
-        assert row[f"{stage}_argmax_mae"] == row[f"{stage}_oracle_mae"]
+        if rule == "max_net_gain":
+            assert float(row[f"{stage}_gain_mae"]) == 0.
+        else:
+            assert float(row[f"{stage}_argmax_accuracy"]) == 1.
+            assert row[f"{stage}_argmax_mae"] == row[f"{stage}_oracle_mae"]
+
+
+def test_gain_selection_resume_and_test_sweep(adaptive_config, samples, tmp_path, monkeypatch):
+    cfg = adaptive_config
+    cfg.task.phase = "halting"
+    cfg.model.execution.inference_rule = "max_net_gain"
+    cfg.trainer.halting_threshold_grid = [10., -10., 0., 0.]
+    cfg.loader.batch_size = 3
+    trainer, training, validation = assemble(cfg, samples, tmp_path / "gain")
+    trainer.fit(training, validation, 3)
+    path = trainer.output_dir / "checkpoints/best.pt"
+    best = load_checkpoint(path)
+    with (trainer.output_dir / "metrics.csv").open() as handle:
+        values = [float(r["validation_gain_mae"]) for r in csv.DictReader(handle)]
+    assert best["best_metric"] == best["task"]["halting_loss"] == "gain_mae"
+    assert best["best_value"] == min(values)
+    assert best["epoch"] == values.index(min(values))
+    calibration = best["calibration"]
+    assert calibration["epoch"] == best["epoch"] + 1
+    assert calibration["gain_mae"] == pytest.approx(best["best_value"])
+    with (trainer.output_dir / "validation_threshold_sweep.csv").open() as handle:
+        rows = list(csv.DictReader(handle))
+    winner = min(rows, key=lambda r: (-int(r["hits"]), float(r["mean_halt_depth"]),
+                                      float(r["threshold"])))
+    assert winner["selected"] == "True"
+    assert float(winner["threshold"]) == calibration["threshold"]
+
+    bundle = DatasetBundle(samples, samples, samples, {"split_id": "fixture"}, 0, "D")
+    monkeypatch.setitem(DATASETS, "qm9", lambda *args: bundle)
+    original = path.read_bytes()
+    _, default = evaluate_halting(path, "cpu")
+    assert default["threshold"] == calibration["threshold"]
+    assert "argmax_accuracy" not in default
+    table, scan = evaluate_halting(path, "cpu", sweep=True)
+    assert table.name == "test_threshold_sweep.csv" and table.exists()
+    assert [r["threshold"] for r in scan] == [-10., 0., 10.]
+    for row in scan:
+        assert "selected" not in row
+        _, hard = evaluate_halting(path, "cpu", threshold=row["threshold"])
+        for key in ("gain_mae", "mae", "oracle_mae", "halt_accuracy", "mean_halt_depth"):
+            assert row[key] == pytest.approx(hard[key], abs=1e-6)
+    _, custom = evaluate_halting(path, "cpu", thresholds=[1.5, -2.])
+    assert [r["threshold"] for r in custom] == [-2., 1.5]
+    assert path.read_bytes() == original
+    del best["calibration"]
+    torch.save(best, path)
+    with pytest.raises(ValueError, match="validation calibration"):
+        evaluate_halting(path, "cpu")
+
+    first, training, validation = assemble(cfg, samples, tmp_path / "first")
+    first.fit(training, validation, 1)
+    last = first.output_dir / "checkpoints/last.pt"
+    resumed, training, validation = assemble(cfg, samples, tmp_path / "resume")
+    resumed.restore(last)
+    resumed.fit(training, validation, 3)
+    assert resumed.best_value == trainer.best_value
+    assert load_checkpoint(resumed.output_dir / "checkpoints/best.pt")["calibration"] == calibration
+    cfg.model.execution.inference_rule = "stop_probability"
+    cfg.trainer.halting_threshold_grid = [0.5]
+    old, _, _ = assemble(cfg, samples, tmp_path / "probability")
+    with pytest.raises(ValueError, match="path_nll"):
+        old.restore(last)
 
 
 @pytest.mark.parametrize("value", ["joint", "warmup", "", None])

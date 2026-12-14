@@ -25,6 +25,15 @@ def read_metrics(path):
 
 
 def history_summary(rows):
+    if "validation_gain_mae" in rows[0]:
+        best = min(rows, key=lambda row: float(row["validation_gain_mae"]))
+        return {
+            "epochs": len(rows),
+            "best_validation_gain_mae_epoch": int(best["epoch"]),
+            "best_validation_gain_mae": finite_float(best["validation_gain_mae"]),
+            "last_validation_gain_mae": finite_float(rows[-1]["validation_gain_mae"]),
+            "last_train_gain_mae": finite_float(rows[-1]["train_gain_mae"]),
+        }
     accuracy_key = "validation_argmax_accuracy"
     best = max(rows, key=lambda row: float(row[accuracy_key]))
     last = rows[-1]
@@ -41,13 +50,21 @@ def history_summary(rows):
     }
 
 
+def oracle_margin(errors):
+    if errors.shape[1] == 1:
+        return torch.zeros_like(errors[:, 0])
+    best = errors.topk(2, dim=1, largest=False).values
+    return best[:, 1] - best[:, 0]
+
+
 def quality_rows(trajectory, majority_depth):
     errors = trajectory["errors"]
     oracle = trajectory["oracle_depth"]
-    argmax = trajectory["argmax_depth"]
+    gain = "gain_mae" in trajectory
+    argmax = trajectory["halt_depth" if gain else "argmax_depth"]
     selected = errors.gather(1, argmax[:, None] - 1).squeeze(1)
     oracle_error = errors.min(dim=1).values
-    margin = errors.sort(dim=1).values[:, 1] - oracle_error
+    margin = oracle_margin(errors)
     result = {
         "sample_count": len(oracle),
         "exact_accuracy": float((argmax == oracle).double().mean()),
@@ -70,10 +87,10 @@ def quality_rows(trajectory, majority_depth):
             .mean()
         ),
         "within_one_depth_accuracy": float(((argmax - oracle).abs() <= 1).double().mean()),
-        "argmax_mae": float(selected.mean()),
+        "hard_mae" if gain else "argmax_mae": float(selected.mean()),
         "oracle_mae": float(oracle_error.mean()),
         "mae_regret": float((selected - oracle_error).mean()),
-        "mean_argmax_depth": float(argmax.double().mean()),
+        "hard_mean_depth" if gain else "mean_argmax_depth": float(argmax.double().mean()),
         "halt_at_max_fraction": float((argmax == errors.shape[1]).double().mean()),
         "majority_depth": majority_depth,
         "majority_accuracy": float((oracle == majority_depth).double().mean()),
@@ -81,7 +98,9 @@ def quality_rows(trajectory, majority_depth):
         "mean_oracle_margin": float(margin.mean()),
     }
     threshold = trajectory["threshold"]
-    if threshold is not None:
+    if gain:
+        result.update(gain_mae=trajectory["gain_mae"], calibrated_threshold=threshold)
+    elif threshold is not None:
         probabilities = trajectory["stop_probabilities"].double()
         hard_depth = probabilities > float(threshold)
         hard_depth[:, -1] = True
@@ -137,17 +156,14 @@ def fixed_depth_rows(trajectories, train_majority_depth):
 
 def margin_bin_rows(trajectories):
     train = trajectories["train"] if "train" in trajectories else next(iter(trajectories.values()))
-    train_sorted = (
-        train["errors"].sort(dim=1).values[:, 1] - train["errors"].sort(dim=1).values[:, 0]
-    )
+    train_sorted = oracle_margin(train["errors"])
     boundaries = torch.quantile(train_sorted, torch.tensor([0.25, 0.5, 0.75]))
     rows = []
     for split, trajectory in trajectories.items():
         errors = trajectory["errors"]
         oracle = trajectory["oracle_depth"]
-        chosen = trajectory["argmax_depth"]
-        sorted_errors = errors.sort(dim=1).values
-        margin = sorted_errors[:, 1] - sorted_errors[:, 0]
+        chosen = trajectory["halt_depth" if "gain_mae" in trajectory else "argmax_depth"]
+        margin = oracle_margin(errors)
         bins = torch.bucketize(margin, boundaries)
         for index, label in enumerate(("Q1", "Q2", "Q3", "Q4")):
             selected = bins == index

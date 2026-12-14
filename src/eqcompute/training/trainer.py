@@ -41,10 +41,15 @@ class Trainer:
         self.config, self.metadata = config, metadata
         self.scheduler = build_scheduler(config["trainer"].get("scheduler"), optimizer)
         self.generator = generator
-        self.maximize_accuracy = config["task"].get("phase") == "halting"
-        self.best_metric = "argmax_accuracy" if self.maximize_accuracy else "mae"
-        if self.maximize_accuracy:
-            self.threshold_grid = threshold_grid(config["trainer"].get("halting_threshold_grid"))
+        self.halting = config["task"].get("phase") == "halting"
+        self.best_metric = "mae"
+        if self.halting:
+            rule = model.execution.inference_rule
+            self.best_metric = "gain_mae" if rule == "max_net_gain" else "argmax_accuracy"
+            self.threshold_grid = threshold_grid(
+                config["trainer"].get("halting_threshold_grid"), rule
+            )
+        self.maximize_accuracy = self.best_metric == "argmax_accuracy"
         self.start_epoch = 0
         self.best_value = -math.inf if self.maximize_accuracy else math.inf
 
@@ -54,11 +59,13 @@ class Trainer:
             raise ValueError("Resume from last.pt; best.pt is for evaluation")
         checkpoint = load_checkpoint(path)
         require_current_controller(checkpoint["config"])
-        if self.maximize_accuracy and (
-            checkpoint["task"].get("halting_loss") != "path_nll"
+        if self.halting and (
+            checkpoint["task"].get("halting_loss") != self.task.halting_loss
             or checkpoint.get("best_metric") != self.best_metric
         ):
-            raise ValueError("Resume requires a path_nll checkpoint selected by argmax_accuracy")
+            raise ValueError(
+                f"Resume requires {self.task.halting_loss} selected by {self.best_metric}"
+            )
         for key in ("model", "task", "dataset", "optimizer", "loader", "seed"):
             saved, current = checkpoint["config"][key], self.config[key]
             if key == "model" and current["execution"]["name"] == "adaptive":
@@ -102,7 +109,7 @@ class Trainer:
 
     def _epoch(self, loader, training):
         self.model.train(training)
-        metric = None if self.maximize_accuracy else self.metric_factory()
+        metric = None if self.halting else self.metric_factory()
         total_loss, count = 0.0, 0
         statistics, statistic_counts = {}, {}
         with torch.set_grad_enabled(training):
@@ -211,10 +218,10 @@ class Trainer:
                 )
             else:
                 log.info(
-                    "epoch=%d train_loss=%.6f validation_mae=%.6f %s",
-                    epoch + 1, train["loss"], validation["mae"], self.task.unit,
+                    "epoch=%d train_loss=%.6f validation_%s=%.6f %s",
+                    epoch + 1, train["loss"], self.best_metric, value, self.task.unit,
                 )
-        if self.maximize_accuracy:
+        if self.halting:
             rng = capture_rng(self.generator)
             try:
                 calibrate_best(self.output_dir, self.model, self.task, validation_loader,

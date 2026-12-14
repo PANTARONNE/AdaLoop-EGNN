@@ -3,6 +3,10 @@ defaults:
   - qm9_adaloop_egnn_predictor
   - _self_
 
+model:
+  execution:
+    # Use stop_probability for the original path NLL controller.
+    inference_rule: max_net_gain
 task:
   phase: halting
 trainer:
