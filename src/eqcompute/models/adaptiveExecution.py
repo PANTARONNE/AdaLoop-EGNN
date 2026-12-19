@@ -5,6 +5,7 @@ from torch import nn
 
 from eqcompute.models.activeGraphs import select_graphs
 from eqcompute.models.execution import FixedDepthExecution
+from eqcompute.models.gainNormalization import DepthGainMAD
 from eqcompute.models.halting import (
     HALTING_FEATURES,
     HALTING_INPUTS,
@@ -18,12 +19,17 @@ from eqcompute.models.trace import AdaptiveInfo, ModelOutput, snapshot
 class AdaptiveExecution(nn.Module):
     def __init__(self, depth, hidden_dim, controller_dim=64, *,
                  inference_rule="stop_probability", threshold=0.5, use_delta=True,
-                 input_mode="delta", pooling="sum"):
+                 input_mode="delta", pooling="sum", gain_normalization="none"):
         super().__init__()
         FixedDepthExecution(depth)  # Reuse the fixed-policy depth contract.
         self.depth = depth
         self.inference_rule = inference_rule
         self.threshold = threshold
+        if gain_normalization not in ("none", "depth_mad"):
+            raise ValueError("gain_normalization must be none or depth_mad")
+        self.gain_transform = None
+        if inference_rule == "max_net_gain" and gain_normalization == "depth_mad":
+            self.gain_transform = DepthGainMAD(depth)
         self.recurrent = input_mode == "gru" and inference_rule != "cdf"
         if inference_rule == "cdf":
             self.controller = LegacyCDFController(hidden_dim, controller_dim, use_delta)
@@ -109,6 +115,7 @@ class AdaptiveExecution(nn.Module):
         initial = state.node_features
         controller_state = None
         predictions, records, scores = {}, {}, []
+        normalized = []
         probabilities = []
         reach = state.node_features.new_ones(graph.num_graphs)
         depths = torch.full((graph.num_graphs,), self.depth, device=reach.device, dtype=torch.long)
@@ -121,6 +128,9 @@ class AdaptiveExecution(nn.Module):
                 score, controller_state = self._score_step(
                     state.node_features, previous, initial, graph, controller_state,
                 )
+                if self.gain_transform is not None:
+                    normalized.append(score)
+                    score = self.gain_transform.decode_step(score, depth)
                 scores.append(score)
                 probability, reach = self._probability_step(score, reach)
                 if probability is not None:
@@ -153,6 +163,8 @@ class AdaptiveExecution(nn.Module):
             torch.ones_like(values[:, :, 0], dtype=torch.bool), stop_scores,
             stop_probabilities,
         )
+        if self.gain_transform is not None:
+            info.normalized_gains = torch.stack(normalized, 1) if normalized else stop_scores
         return ModelOutput(prediction, predictions, records, info)
 
     def _hard(self, initializer, operators, readout, head, graph, context):
@@ -174,6 +186,8 @@ class AdaptiveExecution(nn.Module):
                 score, controller_state = self._score_step(
                     state.node_features, previous, initial, graph, controller_state,
                 )
+                if self.gain_transform is not None:
+                    score = self.gain_transform.decode_step(score, depth)
                 probability, reach = self._probability_step(score, reach)
                 stop = self._should_stop(score, probability, reach)
             result[active_ids[stop]] = prediction[stop]

@@ -54,6 +54,7 @@ def build_egnn(config, property_name):
             config.execution.depth, config.hidden_dim, config.halting.hidden_dim,
             input_mode=config.halting.get("input", "delta"),
             pooling=config.halting.get("pooling", "sum"),
+            gain_normalization=config.halting.get("gain_normalization", "none"),
             use_delta=config.halting.get("use_delta", True), **stop_policy(config.execution),
         )
     else:

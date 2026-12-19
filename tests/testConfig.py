@@ -63,7 +63,11 @@ def test_egnn_backbone_presets_use_local_pyg_qm9(preset):
         ]
         rule = "max_net_gain" if preset.endswith("halting") else "stop_probability"
         assert config.model.execution.inference_rule == rule
-        assert set(config.model.halting) == {"hidden_dim", "input", "pooling"}
+        keys = {"hidden_dim", "input", "pooling"}
+        if preset.endswith("halting"):
+            keys.add("gain_normalization")
+            assert config.model.halting.gain_normalization == "depth_mad"
+        assert set(config.model.halting) == keys
         assert config.model.halting.input == "delta"
         assert config.model.halting.pooling == "sum"
         assert "warmup_epochs" not in config.task

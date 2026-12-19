@@ -27,13 +27,24 @@ def read_metrics(path):
 def history_summary(rows):
     if "validation_gain_mae" in rows[0]:
         best = min(rows, key=lambda row: float(row["validation_gain_mae"]))
-        return {
+        result = {
             "epochs": len(rows),
             "best_validation_gain_mae_epoch": int(best["epoch"]),
             "best_validation_gain_mae": finite_float(best["validation_gain_mae"]),
             "last_validation_gain_mae": finite_float(rows[-1]["validation_gain_mae"]),
             "last_train_gain_mae": finite_float(rows[-1]["train_gain_mae"]),
         }
+        key = "validation_normalized_gain_mae"
+        if key in rows[0]:
+            selected = min(rows, key=lambda row: float(row[key]))
+            result.update(
+                best_validation_normalized_gain_mae_epoch=int(selected["epoch"]),
+                best_validation_normalized_gain_mae=finite_float(selected[key]),
+                validation_gain_mae_at_best_normalized=finite_float(selected["validation_gain_mae"]),
+                last_validation_normalized_gain_mae=finite_float(rows[-1][key]),
+                last_train_normalized_gain_mae=finite_float(rows[-1]["train_normalized_gain_mae"]),
+            )
+        return result
     accuracy_key = "validation_argmax_accuracy"
     best = max(rows, key=lambda row: float(row[accuracy_key]))
     last = rows[-1]

@@ -1,12 +1,47 @@
 """Initialize a fresh halting run from a trained predictor, without optimizer state."""
 
+import csv
 import hashlib
 from pathlib import Path
 
+import torch
 from omegaconf import OmegaConf
 
+from eqcompute.models.trace import TraceSpec
+from eqcompute.tasks.adaptiveRegression import max_net_gain
 from eqcompute.tasks.targetTransform import TargetTransform
 from eqcompute.training.checkpoint import load_checkpoint
+
+
+@torch.inference_mode()
+def fit_gain_transform(model, task, loader, device):
+    """One deterministic pass of the frozen predictor, never the controller."""
+    training = model.training
+    model.eval()
+    gains = []
+    try:
+        for batch in loader:
+            batch = batch.to(device)
+            output = task.predict(
+                model, batch, TraceSpec(predictions=True), execution_mode="predictor_full",
+            )
+            errors = task.depth_errors(output, task.targets(batch))
+            gains.append(max_net_gain(errors).cpu())
+        if not gains:
+            raise ValueError("Cannot fit gain normalization on an empty training split")
+        model.execution.gain_transform.fit(torch.cat(gains))
+    finally:
+        model.train(training)
+
+
+def write_gain_statistics(path, transform):
+    count = transform.sample_count.item()
+    columns = (transform.mean.tolist(), transform.mad.tolist(), transform.scale.tolist())
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["depth", "mean", "mad", "scale", "sample_count"])
+        for depth, row in enumerate(zip(*columns, strict=True), 1):
+            writer.writerow([depth, *row, count])
 
 
 def _predictor_config(model_config):

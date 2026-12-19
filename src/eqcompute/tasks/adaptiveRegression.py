@@ -35,9 +35,12 @@ class AdaptiveRegressionTask(RegressionTask):
         """Apply before constructing the optimizer, including on resume."""
         model.requires_grad_(self.config.phase == "predictor")
         model.execution.controller.requires_grad_(self.config.phase == "halting")
-        self.halting_loss = (
-            "gain_mae" if model.execution.inference_rule == "max_net_gain" else "path_nll"
-        )
+        if model.execution.inference_rule == "max_net_gain":
+            self.halting_loss = (
+                "normalized_gain_mae" if model.execution.gain_transform is not None else "gain_mae"
+            )
+        else:
+            self.halting_loss = "path_nll"
 
     def _training_mode(self, model):
         if self.config.phase == "halting":
@@ -68,11 +71,17 @@ class AdaptiveRegressionTask(RegressionTask):
         oracle_index = oracle_index.squeeze(1)
         statistics = {"oracle_mae": oracle.mean().item()}
         if gain:
+            gains = max_net_gain(errors)
             loss = (
-                F.l1_loss(info.stop_scores, max_net_gain(errors))
+                F.l1_loss(info.stop_scores, gains)
                 if info.stop_scores.numel() else errors.new_zeros(())
             )
             statistics["gain_mae"] = loss.detach().item()
+            transform = model.execution.gain_transform
+            if transform is not None:
+                if gains.numel():
+                    loss = F.l1_loss(info.normalized_gains, transform.encode(gains))
+                statistics["normalized_gain_mae"] = loss.detach().item()
         else:
             loss = path_nll(info.stop_scores, oracle_index)
             argmax_index = info.halt_depth - 1

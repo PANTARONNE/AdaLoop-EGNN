@@ -4,6 +4,9 @@ defaults:
   - _self_
 
 model:
+  halting:
+    # Only used by max_net_gain. Use none for raw gain regression.
+    gain_normalization: depth_mad
   execution:
     # Use stop_probability for the original path NLL controller.
     inference_rule: max_net_gain

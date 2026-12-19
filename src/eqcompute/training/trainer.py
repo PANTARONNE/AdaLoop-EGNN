@@ -45,7 +45,7 @@ class Trainer:
         self.best_metric = "mae"
         if self.halting:
             rule = model.execution.inference_rule
-            self.best_metric = "gain_mae" if rule == "max_net_gain" else "argmax_accuracy"
+            self.best_metric = task.halting_loss if rule == "max_net_gain" else "argmax_accuracy"
             self.threshold_grid = threshold_grid(
                 config["trainer"].get("halting_threshold_grid"), rule
             )
@@ -76,6 +76,10 @@ class Trainer:
                 current["execution"].pop("threshold", None)
                 for config in (saved, current):
                     config["halting"] = {"input": "delta", "pooling": "sum", **config["halting"]}
+                    if config["execution"].get("inference_rule") == "max_net_gain":
+                        config["halting"].setdefault("gain_normalization", "none")
+                    else:
+                        config["halting"].pop("gain_normalization", None)
             if saved != current:
                 raise ValueError(f"Resume configuration mismatch: {key}")
         if (
@@ -215,6 +219,12 @@ class Trainer:
                     epoch + 1, train["loss"], validation["argmax_accuracy"],
                     validation["argmax_mae"], self.task.unit, train["argmax_within_one_accuracy"],
                     validation["argmax_within_one_accuracy"],
+                )
+            elif self.best_metric == "normalized_gain_mae":
+                log.info(
+                    "epoch=%d train_loss=%.6f validation_normalized_gain_mae=%.6f "
+                    "validation_gain_mae=%.6f %s",
+                    epoch + 1, train["loss"], value, validation["gain_mae"], self.task.unit,
                 )
             else:
                 log.info(

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import torch
 from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
 
 from eqcompute.application import train
 from eqcompute.evaluation.adaptiveWriter import write_adaptive_predictions
@@ -19,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def run_smoke(data_root, output_root, device="auto", normalization="mad",
-              inference_rule="stop_probability"):
+              inference_rule="stop_probability", gain_normalization="depth_mad"):
     data_root = Path(data_root).resolve()
     if not (data_root / "processed/data_v3.pt").is_file():
         raise FileNotFoundError("Smoke requires an existing local PyG QM9 processed/data_v3.pt")
@@ -38,6 +39,9 @@ def run_smoke(data_root, output_root, device="auto", normalization="mad",
     config.task.phase = "halting"
     config.model.execution.inference_rule = inference_rule
     gain = inference_rule == "max_net_gain"
+    if gain:
+        OmegaConf.update(config.model.halting, "gain_normalization", gain_normalization,
+                         force_add=True)
     config.trainer.epochs = 2
     config.init_from = str(predictor_output / "checkpoints/best.pt")
     output = train(config)
@@ -77,10 +81,14 @@ def run_smoke(data_root, output_root, device="auto", normalization="mad",
         )
     with (output / "predictions/test_best_adaptive.csv").open() as handle:
         rows = list(csv.DictReader(handle))
-    key = "validation_gain_mae" if gain else "validation_argmax_accuracy"
+    key = "validation_argmax_accuracy"
+    if gain:
+        key = ("validation_normalized_gain_mae" if gain_normalization == "depth_mad"
+               else "validation_gain_mae")
     with (output / "metrics.csv").open() as handle:
         best_row = (min if gain else max)(csv.DictReader(handle), key=lambda row: float(row[key]))
     best = load_checkpoint(checkpoint_path)
+    assert key == "validation_" + best["best_metric"]
     assert best["epoch"] + 1 == int(best_row["epoch"])
     assert best["best_value"] == float(best_row[key])
     summary = {
@@ -99,6 +107,9 @@ def run_smoke(data_root, output_root, device="auto", normalization="mad",
         "halting_consistency": 1.0,
         "average_halt_depth": sum(int(r["halt_depth"]) for r in rows) / len(rows),
     }
+    if gain:
+        summary["gain_normalization"] = gain_normalization
+        summary["validation_gain_mae"] = float(best_row["validation_gain_mae"])
     (output / "smoke_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return output, summary
 
@@ -109,11 +120,13 @@ def main():
     parser.add_argument("--output-root", default=str(ROOT / "outputs"))
     parser.add_argument("--device", default="auto")
     parser.add_argument("--normalization", choices=["mad", "standard", "none"], default="mad")
+    parser.add_argument("--gain-normalization", choices=["depth_mad", "none"], default="depth_mad")
     parser.add_argument("--inference-rule", choices=["max_net_gain", "stop_probability"],
                         default="stop_probability")
     args = parser.parse_args()
     output, summary = run_smoke(
-        args.data_root, args.output_root, args.device, args.normalization, args.inference_rule
+        args.data_root, args.output_root, args.device, args.normalization, args.inference_rule,
+        args.gain_normalization,
     )
     print(json.dumps(summary, indent=2))
     print(f"Smoke output: {output}")

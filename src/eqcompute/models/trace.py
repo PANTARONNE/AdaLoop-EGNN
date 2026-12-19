@@ -27,6 +27,7 @@ class AdaptiveInfo:
     valid_depth_mask: Tensor
     stop_scores: Tensor | None = None  # [B, K-1] raw logits or signed gains.
     stop_probabilities: Tensor | None = None  # [B, K] including final mass, absent for gains.
+    normalized_gains: Tensor | None = None  # Raw controller outputs for depth-MAD supervision.
 
 
 @dataclass

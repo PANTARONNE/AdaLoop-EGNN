@@ -118,9 +118,16 @@ python scripts/train.py experiment=qm9_adaloop_egnn_halting task.target=mu \
 切换输入或聚合方式时通过 `init_from` 开始新停止器训练，`resume` 要求沿用原配置。
 
 **默认停止器**使用 `model.execution.inference_rule=max_net_gain`。令 `e_t` 为原单位下的绝对误差，
-停止器在每个非末层直接预测 `G_t = e_t - min(e_j, j > t)`。若后续各层误差均更大，则收益为负。
-训练和验证均对所有分子、全部非末层的收益计算 MAE。按最低 `validation_gain_mae` 保存
-`best.pt`，并列保留最早轮次。推理在首次预测收益小于等于校准阈值时退出。
+每个非末层的监督目标为 `G_t = e_t - min(e_j, j > t)`。若后续各层误差均更大，则收益为负。
+停止器预设默认启用 `model.halting.gain_normalization=depth_mad`。训练开始前，冻结的预测器
+额外遍历一次训练集，逐层计算收益均值和平均绝对偏差，写入 `gain_normalization.csv` 和检查点。
+训练和验证在归一化空间计算 MAE，按最低 `validation_normalized_gain_mae` 保存 `best.pt`，
+并列保留最早轮次。`metrics.csv` 同时记录原单位下的 `train_gain_mae` 和 `validation_gain_mae`。
+推理先恢复原单位，再在首次预测收益小于等于校准阈值时退出。
+
+对照实验可指定 `model.halting.gain_normalization=none`，直接预测原单位收益并按最低
+`validation_gain_mae` 选模。旧净收益检查点按 `none` 加载，使用新预设续训旧模型时需显式指定
+`model.halting.gain_normalization=none`。续训复用检查点内的统计量，切换模式须从预测器重新初始化。
 
 **原概率模式**可通过 `model.execution.inference_rule=stop_probability` 启用。
 恢复旧概率停止器时也需指定此项。每层的停止概率是到达该层的概率与当前条件停止概率的乘积，末层接收剩余概率。

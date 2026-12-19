@@ -79,7 +79,7 @@ $$
 
 MLP 隐藏层均使用 SiLU（GRU 使用标准 sigmoid 门和 tanh 候选状态），
 末层为带偏置的线性层。`model.halting.hidden_dim` 指定宽度 $C$，默认 64。
-参数跨深度共享，输出对原子排列不变。停止器实验默认采用 `max_net_gain`，线性层直接预测有符号收益。
+参数跨深度共享，输出对原子排列不变。停止器实验默认采用 `max_net_gain`，线性层预测逐层归一化的有符号收益。
 在首次预测收益小于等于验证集校准阈值时退出，末层强制停止。
 
 原概率模式使用 `model.execution.inference_rule=stop_probability`。
@@ -101,7 +101,22 @@ MLP 隐藏层均使用 SiLU（GRU 使用标准 sigmoid 门和 tanh 候选状态�
 记 $e_{i,t}=|\hat y_{i,t}-y_i|$ 为反归一化后的性质绝对误差。对每个 $t<K$，
 监督标签为 $G_{i,t}=e_{i,t}-\min_{t<j\le K} e_{i,j}$。最小值只在严格后续深度上计算，
 保留负收益。标签不额外扣除逐层成本。停止器从当前及历史特征预测收益，真实标签只用于监督和评估。
-损失和 `gain_mae` 均为所有分子、所有非末层的收益绝对误差均值。$K=1$ 时记为零并跳过更新。
+
+默认 `model.halting.gain_normalization=depth_mad`。加载预测器及其性质变换后，用
+`predictor_full` 对训练集完整展开一次，只保留各分子的原单位收益。在 CPU 上用双精度逐层计算
+
+$$
+\mu_t = \frac{1}{N}\sum_i G_{i,t},\qquad
+s_t = \max\left(\frac{1}{N}\sum_i |G_{i,t}-\mu_t|,10^{-8}\right).
+$$
+
+监督目标为 $z_{i,t}=(G_{i,t}-\mu_t)/s_t$。损失 `normalized_gain_mae` 对所有分子和非末层的
+$|\hat z_{i,t}-z_{i,t}|$ 求平均。`full`、`diagnostic`、`hard` 均先恢复
+$\hat G_{i,t}=s_t\hat z_{i,t}+\mu_t$ 再与阈值比较。`gain_mae` 和导出的收益始终使用原单位。
+`gain_normalization.csv` 逐层记录 `depth,mean,mad,scale,sample_count`，其中 `mad` 是应用下限前的值。
+统计量固定在模型 buffer 中，续训和评估直接从检查点恢复。
+
+`model.halting.gain_normalization=none` 时直接以 `gain_mae` 为损失。两种模式在 $K=1$ 时均记零并跳过更新。
 
 ## 概率模式的最优停止路径负对数似然
 
@@ -139,13 +154,16 @@ python scripts/smokeAdaLoop.py --data-root data/qm9 --device auto --inference-ru
 分别训练预测器 1 轮、停止器 2 轮，产生两个独立运行目录。
 检查冻结的预测器状态完全一致，并从停止器 `best.pt` 重建模型执行 full/hard 对照。
 汇总记录预测器目录及 oracle MAE、停止器 MAE 和预测一致性。
-可传 `--normalization standard`。单独使用 `qm9_adaloop_egnn_smoke` 配置默认只训练预测器。
+可传 `--normalization standard` 切换性质归一化，或 `--gain-normalization none` 关闭净收益归一化。
+单独使用 `qm9_adaloop_egnn_smoke` 配置默认只训练预测器。
 
 **Checkpoint 与日志**
 
 `last.pt` 每 epoch 保存 model/controller、optimizer、scheduler、task 阶段、transform 和 RNG。
 两个阶段均从第一轮起选择 `best.pt`。预测器按最低 oracle validation MAE，
-净收益停止器按最低 `validation_gain_mae`，概率停止器按最高 `validation_argmax_accuracy`。并列保留最早一轮。
+净收益停止器按最低 `validation_normalized_gain_mae`，关闭归一化时按最低 `validation_gain_mae`。
+概率停止器按最高 `validation_argmax_accuracy`。并列保留最早一轮。
+旧净收益检查点缺少归一化字段时视为 `none`，续训需指定 `model.halting.gain_normalization=none`。
 续训须沿用原停止规则。恢复旧概率停止器需添加 `model.execution.inference_rule=stop_probability`。
 同阶段恢复使用对应配置，保留原运行的配置覆盖参数，例如：
 
@@ -161,7 +179,9 @@ python scripts/train.py experiment=qm9_adaloop_egnn_halting \
 旧联合训练 checkpoint 不兼容，不实现从旧 Loop 权重迁移。
 
 `metrics.csv` 的指标按样本数加权。两个阶段分别记录在各自运行目录中。
-净收益模式记录 `train_gain_mae` 和 `validation_gain_mae`。概率模式的 `loss` 是最优路径 NLL（自然对数）。其训练和逐轮验证的
+净收益模式记录 `train_gain_mae` 和 `validation_gain_mae`。开启逐层归一化时还记录
+`train_normalized_gain_mae` 和 `validation_normalized_gain_mae`，分别等于 `train_loss`、`validation_loss`。
+概率模式的 `loss` 是最优路径 NLL（自然对数）。其训练和逐轮验证的
 `argmax_accuracy` 和 `argmax_mae` 均按非条件停止概率最大的最浅层计算。
 `oracle_mae` 是逐分子最小绝对误差的均值。`train_executed_depth` 记录训练完整展开的深度 K。
 

@@ -16,7 +16,11 @@ from eqcompute.factories import DATASETS, MODELS, TASKS, construct
 from eqcompute.metrics.regression import RegressionMetrics
 from eqcompute.tasks.targetTransform import TargetTransform
 from eqcompute.training.checkpoint import require_current_controller, seed_everything
-from eqcompute.training.initialization import initialize_halting
+from eqcompute.training.initialization import (
+    fit_gain_transform,
+    initialize_halting,
+    write_gain_statistics,
+)
 from eqcompute.training.optim import build_optimizer
 from eqcompute.training.trainer import Trainer
 
@@ -146,5 +150,13 @@ def train(config):
     logging.getLogger(__name__).info(
         "output=%s parameters=%d device=%s", output_dir, metadata["parameter_count"], device
     )
+    if trainer.halting and model.execution.gain_transform is not None:
+        if not config.resume:
+            logging.getLogger(__name__).info("Fitting depth MAD on the training split")
+            stats_loader = make_loader(
+                bundle.train, config.loader, generator=torch.Generator().manual_seed(config.seed),
+            )
+            fit_gain_transform(model, task, stats_loader, device)
+        write_gain_statistics(output_dir / "gain_normalization.csv", model.execution.gain_transform)
     trainer.fit(loaders["train"], loaders["validation"], config.trainer.epochs)
     return output_dir

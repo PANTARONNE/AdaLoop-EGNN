@@ -444,6 +444,9 @@ def test_gain_selection_resume_and_test_sweep(adaptive_config, samples, tmp_path
     first, training, validation = assemble(cfg, samples, tmp_path / "first")
     first.fit(training, validation, 1)
     last = first.output_dir / "checkpoints/last.pt"
+    # The original checkpoint has no gain_normalization field.
+    assert "gain_normalization" not in load_checkpoint(last)["config"]["model"]["halting"]
+    OmegaConf.update(cfg.model.halting, "gain_normalization", "none", force_add=True)
     resumed, training, validation = assemble(cfg, samples, tmp_path / "resume")
     resumed.restore(last)
     resumed.fit(training, validation, 3)
